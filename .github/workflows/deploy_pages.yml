@@ -1,3 +1,4 @@
+# .github/workflows/deploy_pages.yml
 name: Deploy to GitHub Pages
 
 on:
@@ -26,15 +27,32 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      
+
+      - name: Diagnostics — Pages API access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Prints exactly what the Pages API says, so a red "Setup Pages"
+          # step is self-explaining in the job log (403 = workflow permissions,
+          # 404 = no Pages site yet, 200 = site exists).
+          code=$(curl -s -o /tmp/pages.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/pages") || code="curl-failed"
+          echo "GET /repos/${{ github.repository }}/pages -> HTTP ${code}"
+          head -c 600 /tmp/pages.json 2>/dev/null || true
+          echo ""
+
       - name: Setup Pages
-        uses: actions/configure-pages@v4
-        
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v4
         with:
           path: './docs' # Deploy thư mục docs
-          
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
