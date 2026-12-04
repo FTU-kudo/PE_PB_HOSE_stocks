@@ -38,6 +38,7 @@ import argparse
 import logging
 import sys
 import time
+import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -206,7 +207,29 @@ def load_history() -> pd.DataFrame:
     return df[C.SNAPSHOT_COLS]
 
 
+def _write_status(payload: dict) -> None:
+    """Committed diagnostics channel: the daily workflow stages data/monitor/ even when the
+    compute step fails, so every death path leaves evidence in the repo."""
+    C.MONITOR_DIR.mkdir(parents=True, exist_ok=True)
+    write_if_changed(C.MONITOR_DIR / "daily_status.json", payload)
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Wrapper so an uncaught crash still leaves a diagnosable daily_status.json."""
+    try:
+        return _main(argv)
+    except Exception as e:  # noqa: BLE001
+        log.exception("daily_compute crashed")
+        try:
+            _write_status({"updated_at": utc_now_iso(), "session": None,
+                           "crash": f"{type(e).__name__}: {e}"[:500],
+                           "traceback": traceback.format_exc()[-1500:]})
+        except Exception:  # noqa: BLE001
+            log.exception("could not write crash status")
+        raise
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--force", action="store_true", help="recompute the snapshot even when no new session is detected")
     ap.add_argument("--workers", type=int, default=C.MAX_WORKERS)
@@ -229,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         session = latest_session(client, now)
     except YuantaAPIError as e:
         log.error("FATAL: %s", e)
+        _write_status({"updated_at": utc_now_iso(), "session": None, "stage": "session", "error": str(e)[:300]})
         return 2
     final = session_is_final(now)
     log.info("=== Daily P/E & P/B pipeline | session %s (final: %s) ===", session, final)
@@ -243,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     # 2) fundamentals + universe ----------------------------------------------------
     fund = load_fundamentals()
     if fund is None:
+        _write_status({"updated_at": utc_now_iso(), "session": None, "stage": "fundamentals",
+                       "error": "fundamentals parquet missing or missing eps_ttm/bvps columns"})
         return 1
     try:
         stocks = client.list_stocks(exchange=C.EXCHANGE)
@@ -254,6 +280,8 @@ def main(argv: list[str] | None = None) -> int:
         log.warning("Universe list failed (%s) — falling back to the %d stored tickers", e, len(universe))
     if not universe:
         log.error("FATAL: no tickers to sync")
+        _write_status({"updated_at": utc_now_iso(), "session": None, "stage": "universe",
+                       "error": "empty universe and no stored tickers to fall back to"})
         return 2
     if args.limit:
         universe = universe[:args.limit]

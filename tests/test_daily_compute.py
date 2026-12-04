@@ -245,7 +245,7 @@ def test_distress_caps_inline_redownloads_even_with_few_mismatches(data_dir, mon
     days = trading_days(date(2026, 11, 23), 3)
     bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
     syms = [f"X{i:02d}" for i in range(24)]
-    bad = set(sorted(syms)[:6])
+    bad = set(sorted(syms)[:16])          # > STORM_FAIL_MIN within the first 20 syncs
     fake = FakeHistoryClient({"VNINDEX": bars(1600.0), **{s: bars(50.0) for s in syms}},
                              stocks=[{"symbol": s, "exchange": "HSX", "type": "ST"} for s in syms])
     orig_hist = fake.history
@@ -266,3 +266,27 @@ def test_distress_caps_inline_redownloads_even_with_few_mismatches(data_dir, mon
     assert status["adjustment_storm"] is True
     assert status["results"].get("failed", 0) >= 6                 # the distressed syncs
     assert any("needs_backfill" in f["error"] for f in status["failures"])
+
+
+def test_uncaught_crash_leaves_committed_diagnostics(data_dir, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("vendor parser exploded")
+    monkeypatch.setattr(dc, "_main", boom)
+    try:
+        dc.main([])
+        raised = False
+    except RuntimeError:
+        raised = True
+    assert raised
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    assert "RuntimeError" in status["crash"] and "traceback" in status
+
+
+def test_silent_death_paths_write_status(data_dir, monkeypatch):
+    """The 2026-12-04 16:01 UTC run died without writing any status; every early return
+    must now leave a stage marker so the committed JSON says where it died."""
+    fake = FakeHistoryClient({"VNINDEX": []}, stocks=[])   # latest_session will find no bars
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    assert dc.main([]) == 2
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    assert status.get("stage") == "session"

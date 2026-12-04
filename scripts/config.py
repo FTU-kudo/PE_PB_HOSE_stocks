@@ -57,8 +57,10 @@ HTTP_RETRIES = 5
 MAX_WORKERS = 8
 SESSION_FINAL_AT = time(15, 15)   # bars dated "today" are dropped before this time (ICT)
 OVERLAP_DAYS = 15                 # re-fetched each daily run to detect price adjustments
-STORM_FAIL_MIN = 5              # inline re-downloads are capped once this many syncs fail ...
-STORM_FAIL_PCT = 0.05           # ... or this share of finished syncs fail (API distress)
+STORM_FAIL_MIN = 15             # inline re-downloads are capped once this many syncs fail ...
+STORM_FAIL_PCT = 0.10           # ... or this share of finished syncs fail (API distress).
+                                # Deliberately persistent: a short vendor blip must not cap a
+                                # whole run; the 20% failure-rate gate is the backstop for blips.
 STORM_BACKSTOP_PCT = 0.6        # ... or this share of the universe mismatches (vendor rebase)
 ADJUSTMENT_TOL = 1e-4             # relative close mismatch that triggers a full re-download
 SAFE_NAME = r"^[A-Za-z0-9_.\-]{1,32}$"
