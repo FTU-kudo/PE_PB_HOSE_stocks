@@ -1,3 +1,4 @@
+# scripts/build_dashboard.py
 """Build self-contained GitHub Pages dashboard with light/dark mode."""
 import json, sys
 from datetime import timedelta, datetime, timezone
@@ -87,7 +88,7 @@ UI_STR = {
         'sector': 'Sector',
         'industry': 'Industry',
         'group': 'Group',
-        'footer': 'Auto-updated daily via GitHub Actions · vnstock (KBS) · Chart.js',
+        'footer': 'Auto-updated daily via GitHub Actions · Chart.js',
         'lang_toggle': '🇻🇳 Tiếng Việt',
         'lang_link': 'index-vi.html',
         'metric_wpe': 'Weighted P/E',
@@ -137,7 +138,7 @@ UI_STR = {
         'sector': 'Nhóm Ngành',
         'industry': 'Ngành Nghề',
         'group': 'Nhóm',
-        'footer': 'Cập nhật tự động mỗi ngày qua GitHub Actions · vnstock (KBS) · Chart.js',
+        'footer': 'Cập nhật tự động mỗi ngày qua GitHub Actions · Chart.js',
         'lang_toggle': '🇬🇧 English',
         'lang_link': 'index.html',
         'metric_wpe': 'P/E (Vốn hóa)',
@@ -734,7 +735,7 @@ def build():
     with open(json_en, "w", encoding="utf-8") as f:
         json.dump(payload_en, f, ensure_ascii=False, indent=2, default=str)
     
-    html_en = get_html("en").replace("__DATA_JSON__", json.dumps(payload_en, ensure_ascii=False, default=str))
+    html_en = "<!-- docs/index.html -->\n" + get_html("en").replace("__DATA_JSON__", json.dumps(payload_en, ensure_ascii=False, default=str))
     file_en = Path(DOCS_DIR) / "index.html"
     with open(file_en, "w", encoding="utf-8") as f:
         f.write(html_en)
@@ -746,7 +747,7 @@ def build():
     with open(json_vi, "w", encoding="utf-8") as f:
         json.dump(payload_vi, f, ensure_ascii=False, indent=2, default=str)
         
-    html_vi = get_html("vi").replace("__DATA_JSON__", json.dumps(payload_vi, ensure_ascii=False, default=str))
+    html_vi = "<!-- docs/index-vi.html -->\n" + get_html("vi").replace("__DATA_JSON__", json.dumps(payload_vi, ensure_ascii=False, default=str))
     file_vi = Path(DOCS_DIR) / "index-vi.html"
     with open(file_vi, "w", encoding="utf-8") as f:
         f.write(html_vi)

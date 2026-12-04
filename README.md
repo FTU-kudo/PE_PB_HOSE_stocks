@@ -1,3 +1,4 @@
+<!-- README.md -->
 # 📊 VN-HOSE P/E & P/B Dashboard 🔍
 
 Automated daily pipeline tracking **Price-to-Earnings (P/E)** and **Price-to-Book (P/B)** ratios
@@ -5,6 +6,10 @@ for ~400 stocks on the Ho Chi Minh Stock Exchange (HOSE), published as a self-co
 **GitHub Pages** dashboard — no server, no local setup, run everyday.
 
 **Live dashboard →** [https://ftu-kudo.github.io/PE_PB_HOSE_stocks/](https://ftu-kudo.github.io/PE_PB_HOSE_stocks/)
+
+All market data comes from the public **ysradar** market-data endpoints
+(`scripts/config.py` → `BASE` / `URL_*` constants). **No API key and no GitHub secrets are
+required.** Everything is stored as parquet / JSON / CSV inside this repository.
 
 ---
 
@@ -15,24 +20,24 @@ flowchart TD
     subgraph WEEKLY["🔄 Weekly Fundamentals — Sunday 01:00 UTC"]
         direction TB
         W1["<b>fetch_fundamentals.py</b>"]
-        W2["Reference(KBS)\n.list_by_exchange('HOSE')\n→ ~400 tickers + sectors"]
-        W3["Finance(ticker, KBS)\n.ratio(period='year')\n→ eps_ttm, bvps\n× 400 calls @ 1.2 s each"]
-        W4[("data/fundamentals.parquet\neps_ttm · bvps · sector · group")]
+        W2["list_stock_info?exchange=HSX\n→ ~400 tickers\nICB sector / industry from local CSVs"]
+        W3["financial_statement report API\nKQKD + CDKT, 5-quarter windows\nwalked back to FUND_FLOOR_YEAR\n→ data/statements/<TICKER>.json"]
+        W4["TTM EPS = 4 consecutive quarters\nBVPS = latest equity / shares\nshares = contributed capital / 10,000\n→ data/fundamentals.parquet"]
         W1 --> W2 --> W3 --> W4
     end
 
     subgraph DAILY["📊 Daily Pipeline — Mon–Fri 09:05 UTC (16:05 ICT)"]
         direction TB
         D1["<b>daily_compute.py</b>"]
-        D2["Trading(KBS)\n.price_board(tickers)\n→ close_price\n(batches of 50)"]
+        D2["tradingview history endpoint\nincremental per-ticker sync\n(close in thousand VND → full VND)"]
         D3["PE = close / eps_ttm\nPB = close / bvps\nOutlier filter: PE 0.5–150 · PB 0.1–30"]
-        D4["Sector aggregation\nmedian · mean · IQR · count\nVingroup Ecosystem isolated"]
+        D4["Sector aggregation\nmedian · mean · IQR · market-cap weighted\nVingroup Ecosystem isolated"]
         D5[("data/ticker_history.parquet\ndata/sector_history.parquet\ndata/daily/pe_pb_YYYY-MM-DD.csv")]
         D1 --> D2 --> D3 --> D4 --> D5
     end
 
     subgraph DASH["🌐 GitHub Pages"]
-        P["<b>build_dashboard.py</b>\ndocs/index.html\ndocs/data_latest.json"]
+        P["<b>build_dashboard.py</b>\ndocs/index.html · docs/index-vi.html\ndocs/data_latest.json · docs/data_latest_vi.json"]
     end
 
     W4 -- "cached EPS / BVPS\n(updated weekly)" --> D3
@@ -41,18 +46,18 @@ flowchart TD
 
 ---
 
-## Does vnstock provide daily PE/PB?
+## Does the price feed provide daily P/E & P/B?
 
-**No.** After checking the vnstock v4 source:
+**No.** The charting history endpoint returns OHLCV only. We pull each company's quarterly
+statements (income statement `KQKD` + balance sheet `CDKT`) ourselves and compute
 
-| Source | Columns | PE / PB? |
-|--------|---------|----------|
-| KBS `price_board` | 29 (price · volume · bid-ask · foreign) | ❌ |
-| VCI `price_board` | 77 (LISTING · MATCH · BID_ASK) | ❌ |
-| `Finance.ratio()` | financial ratios | TTM EPS + BVPS ✅ |
+* `eps_ttm` = sum of the four most recent consecutive quarters' parent-company net profit ÷ shares
+* `bvps` = latest parent-company equity ÷ shares
+* `PE = close / eps_ttm` (only when TTM earnings are positive), `PB = close / bvps` (only when equity is positive)
 
-We compute `PE = close / eps_ttm` and `PB = close / bvps` ourselves.
-This gives us full control over the denominator (we extract `trailing_eps` and `book_value_per_share`).
+so we control every denominator, and a point-in-time rebuild
+(`scripts/recompute_point_in_time_history.py`) can restate history using only filings that were
+publicly available on each past day (no look-ahead).
 
 ---
 
@@ -78,27 +83,45 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 .
 ├── .github/
 │   └── workflows/
-│       ├── daily_pe_pb.yml           # Mon–Fri 09:05 UTC (16:05 ICT)
-│       └── weekly_fundamentals.yml   # Sunday 01:00 UTC
+│       ├── daily_pe_pb.yml             # Mon–Fri 09:05 UTC (16:05 ICT)
+│       ├── weekly_fundamentals.yml     # Sunday 01:00 UTC
+│       ├── backfill_history.yml        # manual: 5-year history rebuild
+│       └── deploy_pages.yml            # publishes docs/ to GitHub Pages
 │
 ├── scripts/
-│   ├── __init__.py
-│   ├── config.py                     # all constants in one place
-│   ├── fetch_fundamentals.py         # weekly: EPS + BVPS cache (~400 calls)
-│   ├── daily_compute.py              # daily: close → PE/PB → sector agg → history
-│   └── build_dashboard.py            # daily: parquet → docs/index.html
+│   ├── config.py                       # all constants + endpoint URLs in one place
+│   ├── yuanta_api.py                   # HTTP client: retries, rate limit, HTML-challenge hops, history paging
+│   ├── fundamentals_api.py             # statement endpoints: report windows, walk-back, quarter maths
+│   ├── statements.py                   # report JSON → tidy rows; per-ticker statement store
+│   ├── field_map.py                    # line-item matching (English labels first, Vietnamese fallback)
+│   ├── classification.py               # ICB sector / industry / group from local CSVs
+│   ├── metrics.py                      # TTM EPS, P/E, P/B, guardrails, sector aggregation
+│   ├── store.py                        # parquet / JSON IO with change detection
+│   ├── fetch_fundamentals.py           # weekly: universe → statements → derived JSON → parquet
+│   ├── daily_compute.py                # daily: close → PE/PB → sector agg → history
+│   ├── backfill_5y_history.py          # manual: full-window history rebuild
+│   ├── recompute_point_in_time_history.py  # manual: no-look-ahead restatement of history
+│   ├── probe.py                        # connectivity probe for every endpoint (run first when a job fails)
+│   ├── generate_summary.py             # weekly markdown summary of fundamentals coverage
+│   └── build_dashboard.py              # daily: parquet → docs/ (EN + VI dashboards)
+│
+├── tests/                              # pytest suite — no network needed
 │
 ├── data/
-│   ├── fundamentals.parquet          # EPS, BVPS, sector per ticker (weekly)
-│   ├── ticker_history.parquet        # daily PE/PB per ticker  (appended)
-│   ├── sector_history.parquet        # daily sector medians     (appended)
-│   └── daily/
-│       └── pe_pb_YYYY-MM-DD.csv      # human-readable daily snapshot
+│   ├── fundamentals.parquet            # EPS, BVPS, shares, sector per ticker (weekly)
+│   ├── ticker_history.parquet          # daily PE/PB per ticker  (appended)
+│   ├── sector_history.parquet          # daily sector aggregates (appended)
+│   ├── daily/
+│   │   └── pe_pb_YYYY-MM-DD.csv        # human-readable daily snapshot
+│   ├── statements/                     # raw quarterly statement JSON per ticker (created at runtime)
+│   ├── fundamentals/                   # derived per-ticker JSON (TTM series) (created at runtime)
+│   └── monitor/                        # job status JSON written by each workflow
 │
 ├── docs/
-│   ├── index.html                    # GitHub Pages dashboard (rebuilt daily)
-│   └── data_latest.json              # JSON sidecar for external tooling
+│   ├── index.html · index-vi.html      # GitHub Pages dashboards (rebuilt daily)
+│   └── data_latest.json · data_latest_vi.json
 │
+├── industry.csv · sectors.csv          # ICB classification reference data
 ├── requirements.txt
 ├── .gitignore
 └── README.md
@@ -108,13 +131,17 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 
 ## Data sources
 
-| Data | vnstock call | Frequency | Script |
-|------|-------------|-----------|--------|
-| Ticker universe | `Reference().equity.list_by_exchange('HOSE')` [KBS] | Weekly | `fetch_fundamentals.py` |
-| Sector / ICB | `Reference().equity.list_by_industry()` [VCI → KBS fallback] | Weekly | `fetch_fundamentals.py` |
-| EPS (TTM) | `Finance(ticker, KBS).ratio()` | Weekly | `fetch_fundamentals.py` |
-| BVPS (latest) | same call as EPS | Weekly | `fetch_fundamentals.py` |
-| Daily close price | `Trading(KBS).price_board(tickers)` | Daily | `daily_compute.py` |
+| Data | Endpoint / file | Frequency | Script |
+|------|-----------------|-----------|--------|
+| Ticker universe | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?exchange=HSX` | Weekly | `fetch_fundamentals.py` |
+| Sector / ICB group | local `industry.csv` (+ sector-index lookup fallback) | Weekly | `classification.py` |
+| Quarterly statements | `POST/GET https://ysradarapi.*/api/v3/vietstock/financial_statement/report` (`KQKD`, `CDKT`) | Weekly | `statements.py` |
+| Shares outstanding | contributed-capital line inside the balance sheet | Weekly | `fetch_fundamentals.py` |
+| Daily close price | `GET {BASE}/v2/tradingview/history` (thousand VND, vendor-adjusted) | Daily | `daily_compute.py` |
+
+Prices are returned in **thousand VND** and are dividend/bonus-share adjusted by the vendor.
+The adjustment scales every bar of a ticker equally, so P/E and P/B ratios are unaffected;
+the stored `close` column is converted to full VND (`PRICE_UNIT_VND`).
 
 ---
 
@@ -140,49 +167,43 @@ Values are set to `NaN`, not capped, so sector medians are never skewed by outli
 | **30-day P/E trend** | Line chart for top 8 sectors by stock count |
 | **All HOSE stocks** | Sortable / filterable DataTable — ~400 rows, 7 columns |
 
+Both dashboards are generated from the same payload (`docs/data_latest.json`):
+`index.html` is English, `index-vi.html` is Vietnamese (dark + light themes, English month
+names in charts).
+
 ---
 
 ## Setup
 
-### 1 — Create and clone the repo
+### 1 — Clone the repo
 
 ```bash
-gh repo create vn-pe-pb-analysis --public --clone
-cd vn-pe-pb-analysis
+git clone https://github.com/FTU-kudo/PE_PB_HOSE_stocks.git
+cd PE_PB_HOSE_stocks
 ```
 
-### 2 — Copy project files and push
+### 2 — No secrets to configure
 
-```bash
-# copy all project files into the repo, then:
-git add .
-git commit -m "chore: initial project setup"
-git push -u origin main
-```
+The data endpoints are public: **no API key, no GitHub secrets, no `.env` file.**
+If a data-vendor API-key secret from the previous setup still exists under *Settings →
+Secrets and variables → Actions*, it can be deleted.
 
-### 3 — Add GitHub Secret
-
-**Settings → Secrets and variables → Actions → New repository secret**
-
-| Name | Value |
-|------|-------|
-| `VNSTOCK_API_KEY` | your vnstock Sponsor API key |
-
-Guest tier (20 req/min) works without a key — the scripts log a warning and continue.
-
-### 4 — Enable GitHub Pages
+### 3 — Enable GitHub Pages
 
 **Settings → Pages → Source: GitHub Actions**
 *(We use a custom workflow `.github/workflows/deploy_pages.yml` with a 30-minute timeout instead of the default branch deploy).*
 
-### 5 — First manual run (in order)
+### 4 — First manual run (in order)
 
 ```
-Actions → 🔄 Weekly Fundamentals Refresh → Run workflow   (wait ~10 min)
+Actions → 🔄 Weekly Fundamentals Refresh → Run workflow   (first run downloads full statement history; allow ~30–60 min)
 Actions → 📊 Daily P/E & P/B Update      → Run workflow   (wait ~3 min)
 ```
 
-After step 2, `docs/index.html` is replaced by the live dashboard.
+Optionally run **🧹 Backfill History** (`backfill_history.yml`) once to rebuild the full
+5-year price history after a source change.
+
+After step 4, `docs/index.html` is replaced by the live dashboard.
 From Monday onward everything runs on schedule automatically.
 
 ---
@@ -193,14 +214,28 @@ From Monday onward everything runs on schedule automatically.
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-export VNSTOCK_API_KEY="your-key"
+python -m pytest tests -q             # full test suite, no network needed
 
-python scripts/fetch_fundamentals.py   # ~10 min, one-time
-python scripts/daily_compute.py        # ~3 min, run after market close
-python scripts/build_dashboard.py      # instant
+python -m scripts.probe               # endpoint connectivity probe — run this first when a job fails
+python scripts/fetch_fundamentals.py  # ~30–60 min first run, then incremental (~10 min)
+python scripts/daily_compute.py       # ~3 min, run after market close
+python scripts/build_dashboard.py     # instant
 
 open docs/index.html
 ```
+
+Useful flags (all scripts accept `--symbols`, `--limit`, `--workers` where relevant):
+
+```bash
+python scripts/fetch_fundamentals.py --limit 20          # trial run on 20 tickers
+python scripts/fetch_fundamentals.py --rebuild-only      # re-derive JSON + parquet from stored statements (no API calls)
+python scripts/backfill_5y_history.py --start 2024-01-01 # narrower window
+python scripts/recompute_point_in_time_history.py        # strict no-look-ahead restatement
+```
+
+Each job writes a status file to `data/monitor/` (`daily_status.json`,
+`weekly_status.json`, `backfill_status.json`, `point_in_time_status.json`) which is
+committed by the workflow for observability.
 
 ---
 
@@ -208,6 +243,6 @@ open docs/index.html
 
 | Goal | How |
 |------|-----|
-| **Market-cap weighted PE/PB** | Fetch `shares_outstanding` weekly; add weighted columns to sector aggregation |
-| **Telegram alert** | Add a post-build step in `daily_pe_pb.yml` that sends the sector summary table via the existing bot |
+| **Telegram alert** | Add a post-build step in `daily_pe_pb.yml` that sends the sector summary table (`python scripts/generate_summary.py` already produces markdown) |
 | **Google Sheets export** | Add `gspread` to requirements; write `data_latest.json` into a named sheet after dashboard build |
+| **New ratio (e.g. EV/EBITDA)** | Add the line-item pattern in `scripts/field_map.py`, derive it in `scripts/metrics.py`, extend `SNAPSHOT_COLS` in `scripts/config.py` |

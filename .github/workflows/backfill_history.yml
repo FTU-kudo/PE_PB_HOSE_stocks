@@ -1,0 +1,95 @@
+# .github/workflows/backfill_history.yml
+name: 📜 Rebuild price history
+
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: 'Start date YYYY-MM-DD (default: 5 years ago + 10 days)'
+        required: false
+        default: ''
+      workers:
+        description: 'Parallel download workers'
+        required: false
+        default: '8'
+
+concurrency:
+  group: market-data-update
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    name: Re-download closes & recompute P/E, P/B history
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m pytest tests -q
+
+      - name: Rebuild history
+        run: |
+          ARGS=""
+          if [ -n "${{ inputs.start }}" ]; then ARGS="$ARGS --start ${{ inputs.start }}"; fi
+          if [ -n "${{ inputs.workers }}" ]; then ARGS="$ARGS --workers ${{ inputs.workers }}"; fi
+          echo "Running: python scripts/backfill_5y_history.py $ARGS"
+          python scripts/backfill_5y_history.py $ARGS
+
+      - name: Point-in-time ratios from stored statements
+        run: python scripts/recompute_point_in_time_history.py
+
+      - name: Build GitHub Pages dashboard
+        run: python scripts/build_dashboard.py
+
+      - name: Commit and push
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name  "github-actions[bot]"
+          git add data/ docs/
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+          else
+            DATE=$(date -u '+%Y-%m-%d')
+            git commit -m "📜 History rebuild ${DATE} [skip ci]"
+            for i in 1 2 3; do
+              git pull --rebase origin main && git push origin main && break
+              echo "Push attempt $i failed. Waiting 10s..."
+              sleep 10
+            done
+          fi
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### 📜 History rebuild"
+            echo ""
+            for f in data/monitor/backfill_status.json data/monitor/point_in_time_status.json; do
+              if [ -f "$f" ]; then
+                echo "\`${f}\`:"
+                echo '```json'
+                cat "$f"
+                echo ''
+                echo '```'
+              fi
+            done
+          } >> $GITHUB_STEP_SUMMARY

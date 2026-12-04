@@ -1,20 +1,33 @@
+# .github/workflows/weekly_fundamentals.yml
 name: 🔄 Weekly Fundamentals Refresh
 
 on:
   schedule:
-    - cron: '0 1 * * 0'
+    - cron: '0 1 * * 0'    # Sunday 08:00 Vietnam time
   workflow_dispatch:
     inputs:
-      reason:
-        description: 'Reason for manual trigger (optional)'
+      mode:
+        description: 'incremental | full | rebuild_only'
         required: false
-        default: 'Manual refresh'
+        default: 'incremental'
+      symbols:
+        description: 'Optional comma-separated tickers (e.g. ANV,VCB)'
+        required: false
+        default: ''
+      limit:
+        description: 'Optional: only the first N tickers (trial runs)'
+        required: false
+        default: '0'
+
+concurrency:
+  group: market-data-update
+  cancel-in-progress: false
 
 jobs:
   refresh-fundamentals:
-    name: Fetch EPS & BVPS for all HOSE tickers
+    name: Fetch quarterly statements, build EPS / BVPS / shares
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     permissions:
       contents: write
@@ -36,57 +49,35 @@ jobs:
       - name: Install dependencies
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Diagnose environment
+      - name: Run unit tests
+        run: python -m pytest tests -q
+
+      - name: Probe data source
+        run: python -m scripts.probe
+
+      - name: Fetch fundamentals
         run: |
-          echo "=== Python & vnstock ==="
-          python --version
-          pip show vnstock | grep -E "Name|Version" || echo "vnstock not found"
+          ARGS=""
+          case "${{ inputs.mode }}" in
+            full)         ARGS="--full" ;;
+            rebuild_only) ARGS="--rebuild-only" ;;
+            *)            ARGS="" ;;
+          esac
+          if [ -n "${{ inputs.symbols }}" ]; then ARGS="$ARGS --symbols ${{ inputs.symbols }}"; fi
+          if [ -n "${{ inputs.limit }}" ] && [ "${{ inputs.limit }}" != "0" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
+          echo "Running: python scripts/fetch_fundamentals.py $ARGS"
+          python scripts/fetch_fundamentals.py $ARGS
 
-          echo "=== vnstock imports ==="
-          python -c "
-          for cls in ['Reference', 'Fundamental', 'Trading']:
-              try:
-                  exec(f'from vnstock import {cls}; print(f\"  {cls} OK\")')
-              except Exception as e:
-                  print(f'  {cls} FAILED: {e}')
-          "
-
-          echo "=== Test ratio() column format ==="
-          python -c "
-          import sys; sys.path.insert(0, '.')
-          try:
-              from vnstock import Fundamental
-              df = Fundamental().equity('VCB').ratio(lang='en')
-              print(f'  ratio() columns: {list(df.columns)}')
-              print(f'  Sample period: {df[\"period\"].iloc[0] if \"period\" in df.columns else \"N/A\"}')
-              print(f'  trailing_eps present: {\"trailing_eps\" in df.columns}')
-              print(f'  book_value_per_share present: {\"book_value_per_share\" in df.columns}')
-          except Exception as e:
-              print(f'  ratio() test FAILED: {e}')
-          "
-
-          echo "=== scripts.config import ==="
-          python -c "
-          import sys; sys.path.insert(0, '.')
-          from scripts.config import EXCHANGE, FUND_BATCH_SLEEP, FUND_BATCH_EVERY
-          print(f'  OK — EXCHANGE={EXCHANGE}, sleep={FUND_BATCH_SLEEP}s, every={FUND_BATCH_EVERY}')
-          " || echo "  scripts.config FAILED"
-
-      - name: Fetch TTM EPS & BVPS for all HOSE tickers
-        env:
-          VNSTOCK_API_KEY: ${{ secrets.VNSTOCK_API_KEY }}
-        run: python scripts/fetch_fundamentals.py
-
-      - name: Commit and push fundamentals cache
+      - name: Commit and push statements + fundamentals
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name  "github-actions[bot]"
-          git add data/fundamentals.parquet
+          git add data/statements data/fundamentals data/fundamentals.parquet data/monitor
           if git diff --staged --quiet; then
             echo "No changes in fundamentals."
           else
             DATE=$(date -u '+%Y-%m-%d')
-            COUNT=$(python -c "import pandas as pd; df=pd.read_parquet('data/fundamentals.parquet'); print(len(df))")
+            COUNT=$(python -c "import pandas as pd; print(len(pd.read_parquet('data/fundamentals.parquet')))" 2>/dev/null || echo "?")
             git commit -m "🔄 Weekly fundamentals refresh ${DATE} (${COUNT} tickers) [skip ci]"
             for i in 1 2 3; do
               git pull --rebase origin main && git push origin main && break
@@ -98,8 +89,15 @@ jobs:
       - name: Write job summary
         if: always()
         run: |
-          DATE=$(date -u '+%Y-%m-%d')
-          echo "### 🔄 Weekly Fundamentals — ${DATE}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          python3 scripts/generate_summary.py >> $GITHUB_STEP_SUMMARY \
-            || echo "⚠️ data/fundamentals.parquet not found." >> $GITHUB_STEP_SUMMARY
+          {
+            echo "### 🔄 Weekly Fundamentals"
+            echo ""
+            python scripts/generate_summary.py || echo "⚠️ data/fundamentals.parquet not found."
+            echo ""
+            if [ -f data/monitor/fundamentals_status.json ]; then
+              echo '```json'
+              cat data/monitor/fundamentals_status.json
+              echo ''
+              echo '```'
+            fi
+          } >> $GITHUB_STEP_SUMMARY

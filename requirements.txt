@@ -1,8 +1,8 @@
---extra-index-url https://vnstocks.com/api/simple
-vnstock
-vnai
+# requirements.txt
+# Runtime + test dependencies (installed by the GitHub Actions workflows).
+# The pipeline talks to the market-data APIs directly with `requests` — no data-vendor library.
 pandas>=2.0.0
 numpy>=1.24.0
 pyarrow>=14.0.0
 requests>=2.31.0
-python-dotenv>=1.0.0
+pytest>=8.0.0

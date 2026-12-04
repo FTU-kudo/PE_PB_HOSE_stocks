@@ -1,19 +1,26 @@
+# .github/workflows/daily_pe_pb.yml
 name: 📊 Daily P/E & P/B Update
 
 on:
   schedule:
-    - cron: '5 9 * * 1-5'
+    - cron: '5 9 * * 1-5'   # 16:05 Vietnam time — after the 15:15 session-final cutoff
   workflow_dispatch:
     inputs:
       force_run:
-        description: 'Force run even outside market days'
+        description: 'Force recompute even when there is no new trading session'
         required: false
         default: 'false'
 
+# One writer at a time across the repo's data workflows.
+concurrency:
+  group: market-data-update
+  cancel-in-progress: false
+
 jobs:
   daily-update:
-    name: Fetch close prices & compute PE/PB
+    name: Fetch closes & compute P/E, P/B
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     permissions:
       contents: write
@@ -35,48 +42,24 @@ jobs:
       - name: Install dependencies
         run: pip install --upgrade pip && pip install -r requirements.txt
 
-      - name: Diagnose environment
-        run: |
-          echo "=== Python & vnstock ==="
-          python --version
-          pip show vnstock | grep -E "Name|Version" || echo "vnstock not installed"
+      - name: Run unit tests
+        run: python -m pytest tests -q
 
-          echo "=== vnstock imports ==="
-          python -c "
-          for cls in ['Reference', 'Trading']:
-              try:
-                  exec(f'from vnstock import {cls}; print(f\"  {cls} OK\")')
-              except Exception as e:
-                  print(f'  {cls} FAILED: {e}')
-          "
-
-          echo "=== Check fundamentals cache ==="
-          if [ -f data/fundamentals.parquet ]; then
-            python -c "
-          import pandas as pd, os, datetime
-          df    = pd.read_parquet('data/fundamentals.parquet')
-          mtime = datetime.date.fromtimestamp(os.path.getmtime('data/fundamentals.parquet'))
-          print(f'  {len(df)} tickers | cache date: {mtime}')
-          print(f'  Columns: {list(df.columns)}')
-          print(f'  TTM EPS valid: {df[\"eps_ttm\"].notna().sum()} | BVPS valid: {df[\"bvps\"].notna().sum()}')
-          "
-          else
-            echo "  WARNING: data/fundamentals.parquet not found — run Weekly Fundamentals first."
-          fi
+      - name: Probe data source
+        run: python -m scripts.probe
 
       - name: Ensure fundamentals cache exists
-        env:
-          VNSTOCK_API_KEY: ${{ secrets.VNSTOCK_API_KEY }}
         run: |
           if [ ! -f data/fundamentals.parquet ]; then
-            echo "Fundamentals missing. Auto-running fetch..."
-            python scripts/fetch_fundamentals.py
+            echo "Fundamentals missing — running a full fundamentals fetch (slow on the first run)..."
+            python scripts/fetch_fundamentals.py --full
           fi
 
-      - name: Compute daily PE/PB
-        env:
-          VNSTOCK_API_KEY: ${{ secrets.VNSTOCK_API_KEY }}
-        run: python scripts/daily_compute.py
+      - name: Compute daily P/E & P/B
+        run: |
+          FORCE=""
+          if [ "${{ inputs.force_run }}" = "true" ]; then FORCE="--force"; fi
+          python scripts/daily_compute.py $FORCE
 
       - name: Build GitHub Pages dashboard
         run: python scripts/build_dashboard.py
@@ -89,8 +72,8 @@ jobs:
           if git diff --staged --quiet; then
             echo "No changes to commit."
           else
-            DATE=$(date -u '+%Y-%m-%d')
-            git commit -m "📊 P/E P/B daily update ${DATE} [skip ci]"
+            SESSION=$(python -c "import json; print(json.load(open('data/monitor/daily_status.json')).get('session', 'unknown'))" 2>/dev/null || echo unknown)
+            git commit -m "📊 P/E P/B daily update ${SESSION} [skip ci]"
             for i in 1 2 3; do
               git pull --rebase origin main && git push origin main && break
               echo "Push attempt $i failed. Waiting 10s..."
@@ -101,12 +84,20 @@ jobs:
       - name: Write job summary
         if: always()
         run: |
-          DATE=$(date -u '+%Y-%m-%d')
-          echo "### 📊 Daily P/E & P/B — ${DATE}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ -f "data/daily/pe_pb_${DATE}.csv" ]; then
-            ROWS=$(wc -l < "data/daily/pe_pb_${DATE}.csv")
-            echo "✅ Snapshot: \`data/daily/pe_pb_${DATE}.csv\` (${ROWS} rows)" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "⚠️ No snapshot found for ${DATE}" >> $GITHUB_STEP_SUMMARY
-          fi
+          {
+            echo "### 📊 Daily P/E & P/B"
+            echo ""
+            if [ -f data/monitor/daily_status.json ]; then
+              echo '```json'
+              cat data/monitor/daily_status.json
+              echo ''
+              echo '```'
+            else
+              echo "⚠️ data/monitor/daily_status.json not found (pipeline did not run)"
+            fi
+            LATEST=$(ls -t data/daily/pe_pb_*.csv 2>/dev/null | head -1)
+            if [ -n "$LATEST" ]; then
+              ROWS=$(wc -l < "$LATEST")
+              echo "- Snapshot: \`$LATEST\` ($((ROWS-1)) stocks)"
+            fi
+          } >> $GITHUB_STEP_SUMMARY

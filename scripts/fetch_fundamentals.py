@@ -1,388 +1,426 @@
+# scripts/fetch_fundamentals.py
+"""Weekly fundamentals refresh: quarterly statements -> TTM EPS, BVPS and shares for every HOSE stock.
+
+Data source
+------------
+The Vietstock statement API served through the ysradar host (see scripts/fundamentals_api.py):
+  GET https://ysradarapi.yuanta.com.vn/api/v3/vietstock/financial_statement/report
+      ?report_type=KQKD|CDKT &stock_code=<SYM> &term_code=Q<n> &year_period=<y> &unit=1000000 ...
+Each call returns the 5 quarters ending at the anchor, newest first; history is fetched by
+walk_back (re-anchoring one quarter before the oldest period received). Money values are VND
+million and are converted to VND here.
+
+What is assumed (and cannot be avoided — documented so nobody has to guess later)
+  * filing date: the API provides none, so `published` = period end + regulatory deadline
+    (config.PUBLISH_LAG_DAYS). If the API ever exposes a real date it is used instead.
+  * shares outstanding: not in the statements; ~= contributed capital / 10,000 VND par value.
+  * quarterly figures are single quarters, not year-to-date (config.FUND_CUMULATIVE stays False;
+    `looks_cumulative` reports suspects in data/monitor/fundamentals_status.json).
+
+Outputs
+  data/statements/<SYM>.json      raw KQKD + CDKT lines (source of truth)
+  data/fundamentals/<SYM>.json    derived quarter records: period_end, published,
+                                  net_income_parent, equity_parent, shares  (VND)
+  data/fundamentals.parquet       flat latest snapshot consumed by the daily job:
+                                  ticker, eps_ttm, bvps, shares, eps_method, fetched_date,
+                                  sector, industry, group, period_end, published, ni_ttm, equity_parent
+  data/monitor/fundamentals_status.json
+
+Usage
+  python scripts/fetch_fundamentals.py                  # incremental (skips stocks up to date)
+  python scripts/fetch_fundamentals.py --full           # re-download history to FUND_FLOOR_YEAR
+  python scripts/fetch_fundamentals.py --symbols ANV,VCB --limit 5
+  python scripts/fetch_fundamentals.py --rebuild-only   # no API calls: rebuild derived files + parquet
+Exit codes: 0 ok | 1 partial failures | 2 nothing usable
 """
-Weekly fundamentals refresh.
+from __future__ import annotations
 
-What we fetch per ticker
-------------------------
-  eps_ttm  — Trailing EPS (TTM), read directly from vnstock's
-              Fundamental().equity(ticker).ratio() column 'trailing_eps'.
-              vnstock pre-computes this; no manual VAS deaccumulation needed.
-
-  bvps     — Book Value Per Share, from column 'book_value_per_share'.
-              We take the most recent period row (latest quarterly filing).
-
-API call
---------
-  Fundamental().equity(ticker).ratio(lang='en')
-
-Returns a long-format DataFrame where each row is one period (e.g. "2026-Q2")
-and columns are: period | trailing_eps | book_value_per_share | pe | pb |
-                 dividend_yield | beta
-
-We sort by period descending and read row 0.
-"""
-
-import os, sys, time, logging, warnings
-from pathlib import Path
+import argparse
+import logging
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-warnings.filterwarnings("ignore")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-if "__file__" in globals():
-    PROJECT_ROOT = Path(__file__).resolve().parent.parent
-else:
-    PROJECT_ROOT = Path.cwd()
-
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from scripts.config import (
-    EXCHANGE, FUND_FILE,
-    FUND_BATCH_SLEEP, FUND_BATCH_EVERY, FUND_BATCH_PAUSE,
-    FUND_MAX_RETRIES, FUND_RETRY_WAIT,
-    DATA_DIR, DAILY_DIR,
+from scripts import config as C
+from scripts.classification import load_classification
+from scripts.fundamentals_api import (
+    FundamentalsClient, assumed_publish, expected_latest_quarter,
+    sane_period_end, walk_back,
 )
+from scripts.field_map import pick
+from scripts.store import read_json, utc_now_iso, write_if_changed, write_parquet_if_changed
+from scripts.statements import build_statements, merge_statements, statements_to_rows
+from scripts.yuanta_api import YuantaAPIError, YuantaClient, now_vn
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s | %(levelname)s | %(message)s",
-                    datefmt="%H:%M:%S")
-log = logging.getLogger(__name__)
+log = logging.getLogger("fundamentals")
 
-for d in [DATA_DIR, DAILY_DIR, "docs"]:
-    Path(d).mkdir(parents=True, exist_ok=True)
+PARQUET_COLS = ["ticker", "eps_ttm", "bvps", "shares", "eps_method", "fetched_date",
+                "sector", "industry", "group", "period_end", "published", "ni_ttm", "equity_parent"]
 
 
-# ── Auth ──────────────────────────────────────────────────────────────────────
-def register_vnstock() -> None:
-    api_key = os.getenv("VNSTOCK_API_KEY", "").strip()
-    if not api_key:
-        log.warning("VNSTOCK_API_KEY not set — Guest mode (20 req/min).")
-        return
-    try:
-        from vnstock import set_api_key
-        set_api_key(api_key)
-        log.info("vnstock registered via set_api_key.")
-        return
-    except (ImportError, AttributeError):
-        pass
-    for module, func in [
-        ("vnstock",             "register_user"),
-        ("vnstock.common.user", "register_user"),
-        ("vnstock",             "init_user"),
-    ]:
-        try:
-            mod = __import__(module, fromlist=[func])
-            getattr(mod, func)(api_key=api_key)
-            log.info(f"vnstock registered via {module}.{func}")
-            return
-        except (ImportError, AttributeError):
+# ---------------------------------------------------------------- statements -> quarter records
+def build_quarters(rows: list[dict]) -> tuple[list[dict], dict]:
+    """Parsed long rows (income statement + balance sheet) -> quarter records in VND,
+    plus the line item each field was matched from.
+
+    Parent equity handling (bug-fixed, do not "simplify"):
+      * the balance-sheet equity line includes minority interests from 2015 on; before 2015
+        minority sat OUTSIDE equity as a separate line. The balance-sheet identity decides:
+        if assets - liabilities - equity is closer to the minority amount than to 0, minority
+        is outside and must NOT be subtracted again.
+      * when no equity line is recognised (banks, odd layouts) equity is derived as
+        total assets - total liabilities; if liabilities >= assets, equity stays None.
+    """
+    by: dict[tuple[int, int], list[dict]] = {}
+    for r in rows:
+        by.setdefault((r["year"], r["term"]), []).append(r)
+    out, sources = [], {}
+    for (y, q), rs in sorted(by.items()):
+        ni, ni_src = pick(rs, "net_income_parent")
+        if ni is None:
+            ni, ni_src = pick(rs, "net_income_total")
+            ni_src = f"FALLBACK total profit: {ni_src}" if ni_src else None
+        eq, eq_src = pick(rs, "equity_total")
+        if eq is None:
+            ta, _ = pick(rs, "total_assets")
+            tl, _ = pick(rs, "total_liabilities")
+            if ta is not None and tl is not None and ta - tl > 0:
+                eq, eq_src = ta - tl, "derived: total assets - total liabilities"
+        mi, _ = pick(rs, "minority_interest")
+        ta_, _ = pick(rs, "total_assets")
+        tl_, _ = pick(rs, "total_liabilities")
+        cc, cc_src = pick(rs, "charter_capital")
+        if ni is None and eq is None and cc is None:
             continue
-        except Exception as exc:
-            log.warning(f"{module}.{func}: {exc}")
-            break
-    log.warning("Could not register API key. Guest mode.")
+        end = rs[0]["period_end"]
+        pub = next((r["published"] for r in rs if r.get("published")), None) or assumed_publish(end, q)
+        minority_outside = bool(eq is not None and mi and ta_ is not None and tl_ is not None
+                                and abs((ta_ - tl_ - eq) - mi) < abs(ta_ - tl_ - eq))
+        out.append({"period_end": end.isoformat(), "published": pub.isoformat(),
+                    "net_income_parent": None if ni is None else ni * C.FUND_UNIT,
+                    "equity_parent": None if eq is None else (eq if minority_outside else eq - (mi or 0.0)) * C.FUND_UNIT,
+                    "shares": None if cc is None or cc <= 0 else cc * C.FUND_UNIT / C.PAR_VALUE_VND})
+        sources = {"net_income_parent": ni_src, "equity": eq_src, "charter_capital": cc_src}
+    return out, sources
 
 
-# ── Ticker discovery ──────────────────────────────────────────────────────────
-def get_hose_tickers() -> list[str]:
-    log.info("Fetching HOSE ticker universe...")
-    from vnstock import Reference
-    ref = Reference()
-    df  = None
-    for label, fn in [
-        ("positional HOSE",     lambda: ref.equity.list_by_exchange("HOSE")),
-        ("positional HSX",      lambda: ref.equity.list_by_exchange("HSX")),
-        ("no-arg all",          lambda: ref.equity.list_by_exchange()),
-        ("listing.all_symbols", lambda: ref.listing.all_symbols()),
-    ]:
-        try:
-            r = fn()
-            if r is not None and not r.empty:
-                df = r
-                log.info(f"  Strategy '{label}' OK ({len(df)} rows).")
-                break
-        except Exception as exc:
-            log.debug(f"  Strategy '{label}' failed: {exc}")
-
-    if df is None or df.empty:
-        raise RuntimeError("All strategies to fetch HOSE tickers failed.")
-
-    exch_col = next(
-        (c for c in df.columns if c.lower() in
-         ("exchange", "san", "listing_on", "comgroupcode", "market")), None)
-    if exch_col:
-        before = len(df)
-        df = df[df[exch_col].str.upper().isin(["HOSE", "HSX"])]
-        log.info(f"  Exchange filter: {before} → {len(df)}.")
-
-    ticker_col = next(
-        (c for c in df.columns if c.lower() in
-         ("ticker", "symbol", "code", "stock_code")), df.columns[0])
-    raw = df[ticker_col].dropna().str.upper().str.strip()
-
-    type_col = next(
-        (c for c in df.columns if c.lower() in
-         ("type", "instrument_type", "security_type", "comtypecode")), None)
-    if type_col:
-        stock_types = {"stock", "equity", "s", "cp", "commonstock", "common_stock"}
-        raw = raw[df[type_col].str.lower().isin(stock_types)]
-        log.info(f"  Type filter → {len(raw)} stocks.")
-    else:
-        before = len(raw)
-        raw = raw[raw.str.match(r"^[A-Z]{3}$")]
-        log.info(f"  Regex filter: {before} → {len(raw)} stocks.")
-
-    log.info(f"  → {len(raw)} HOSE stocks ready.")
-    return raw.tolist()
+def merge_quarters(old: list[dict], new: list[dict]) -> list[dict]:
+    """Union by period_end; fresh non-null values replace stored ones (restatements), nulls never erase data."""
+    by = {q["period_end"]: dict(q) for q in old}
+    for q in new:
+        cur = by.setdefault(q["period_end"], dict(q))
+        cur.update({k: v for k, v in q.items() if v is not None})
+    return [by[k] for k in sorted(by)]
 
 
-# ── Sector mapping ────────────────────────────────────────────────────────────
-def get_sector_map(tickers: list[str]) -> pd.DataFrame:
-    from scripts.config import VINGROUP_TICKERS, VINGROUP_GROUP
-    from vnstock import Reference
-    ref  = Reference()
-    base = pd.DataFrame({"ticker": tickers})
-    base["sector"] = base["industry"] = "Unknown"
+def looks_cumulative(quarters: list[dict]) -> bool:
+    """Heuristic: net income rising Q1<Q2<Q3<Q4 within most years suggests year-to-date figures."""
+    years: dict[str, dict[int, float]] = {}
+    for q in quarters:
+        if q.get("net_income_parent") is not None:
+            years.setdefault(q["period_end"][:4], {})[(int(q["period_end"][5:7]) - 1) // 3 + 1] = q["net_income_parent"]
+    full = [v for v in years.values() if len(v) == 4 and all(x > 0 for x in v.values())]
+    return bool(full) and sum(v[1] < v[2] < v[3] < v[4] for v in full) / len(full) >= 0.8
 
-    raw = None
-    for label, fn in [
-        ("VCI list_by_industry", lambda: ref.equity.list_by_industry()),
-        ("KBS sectors",          lambda: ref.industry.sectors()),
-    ]:
-        try:
-            r = fn()
-            if r is not None and not r.empty:
-                raw = r
-                log.info(f"Sector data from {label}: {len(raw)} rows | cols: {list(raw.columns)}")
-                break
-        except Exception as exc:
-            log.warning(f"Sector '{label}' failed: {exc}")
 
-    if raw is None or raw.empty:
-        log.warning("No sector data — all tickers will be 'Unknown'.")
-        base["group"] = "Unknown"
-        mask = base["ticker"].isin(VINGROUP_TICKERS)
-        base.loc[mask, "group"] = VINGROUP_GROUP
+# ---------------------------------------------------------------- derived per-symbol file
+def rebuild_symbol(sym: str, stmt: dict | None = None) -> tuple[str, ...]:
+    """Derive data/fundamentals/<SYM>.json from data/statements/<SYM>.json. No API calls, so
+    label-matching or date fixes apply to the whole history instantly. Returns the fields the
+    LATEST quarter is missing."""
+    stmt_path = C.STATEMENTS_DIR / f"{sym}.json"
+    stmt = stmt if stmt is not None else read_json(stmt_path)
+    if not stmt or not stmt.get("periods"):
+        return ("no_statements",)
+    healed = False
+    for p in stmt["periods"]:            # repair period dates written by an earlier parser (e.g. 1970-01-01)
+        good = sane_period_end(p["y"], p["q"], date.fromisoformat(p["end"]) if p.get("end") else None).isoformat()
+        if p.get("end") != good:
+            p["end"], healed = good, True
+        if p.get("pub") and p["pub"] < "1990":
+            del p["pub"]
+            healed = True
+    if healed:
+        write_if_changed(stmt_path, stmt)
+    quarters, sources = build_quarters(statements_to_rows(stmt))
+    if not quarters:
+        return ("net_income_parent", "equity_parent", "shares")
+    write_if_changed(C.FUND_DERIVED_DIR / f"{sym}.json", {
+        "symbol": sym,
+        "basis": "as returned by the statement API (consolidated vs separate not verified)",
+        "published_basis": "API filing date when provided, otherwise assumed: period end + regulatory deadline",
+        "unit": "VND", "sources": sources, "quarters": quarters})
+    latest = quarters[-1]
+    return tuple(k for k in ("net_income_parent", "equity_parent", "shares") if latest.get(k) is None)
+
+
+@dataclass
+class Result:
+    symbol: str
+    status: str            # up_to_date | skipped_recent | updated | unchanged | empty | failed
+    error: str | None = None
+    missing: tuple = ()    # fields absent in the latest stored quarter
+
+
+def sync_symbol(client, sym: str, today: date, full: bool = False, checked: dict | None = None) -> Result:
+    """Download (or refresh) one symbol's statements, then rebuild its derived file."""
+    stmt_path = C.STATEMENTS_DIR / f"{sym}.json"
+    path = C.FUND_DERIVED_DIR / f"{sym}.json"
+    try:
+        old = read_json(path) or {}
+        quarters = old.get("quarters", [])
+        expected = expected_latest_quarter(today)
+        have = max(((int(q["period_end"][:4]), (int(q["period_end"][5:7]) - 1) // 3 + 1)
+                    for q in quarters if q.get("net_income_parent") is not None), default=None)
+        if not full and have and have >= expected and stmt_path.exists():
+            return Result(sym, "up_to_date")
+        last_check = (checked or {}).get(sym)
+        # throttle repeat requests only for stocks that already have statements
+        # (a missing statements file always downloads)
+        if not full and stmt_path.exists() and last_check and (today - date.fromisoformat(last_check)).days < C.FUND_RECHECK_DAYS:
+            return Result(sym, "skipped_recent")
+        deep = full or not stmt_path.exists()
+        rows: list[dict] = []
+        for rtype in C.FUND_REPORTS:
+            rows += walk_back(client, sym, rtype, expected) if deep else walk_back(client, sym, rtype, expected, max_batches=1)
+        if not rows:
+            return Result(sym, "empty")
+        stmt = merge_statements(read_json(stmt_path) or {}, build_statements(rows))
+        changed = write_if_changed(stmt_path, {"symbol": sym, "unit": "VND million (ratios as provided)", **stmt})
+        missing = rebuild_symbol(sym, stmt)
+        return Result(sym, "updated" if changed else "unchanged", missing=missing)
+    except (YuantaAPIError, OSError, KeyError, ValueError) as e:
+        return Result(sym, "failed", error=str(e)[:300])
+
+
+# ---------------------------------------------------------------- flat parquet snapshot
+def latest_snapshot(sym: str, quarters: list[dict], today: date) -> dict:
+    """One parquet row per symbol from its derived quarter records.
+
+    TTM = sum of FOUR CONSECUTIVE single quarters of net profit attributable to the parent,
+    taken at the latest filing (never fabricated from fewer quarters). EPS is published only
+    when TTM > 0; BVPS = parent equity / shares. `published` of the latest filing feeds the
+    staleness gate in scripts/metrics.py.
+    """
+    base = {"ticker": sym, "eps_ttm": np.nan, "bvps": np.nan, "shares": np.nan, "eps_method": "no_data",
+            "fetched_date": str(today), "period_end": None, "published": None,
+            "ni_ttm": np.nan, "equity_parent": np.nan}
+    rows = [q for q in quarters if str(q.get("period_end") or "") >= "1990-01-01"]
+    if not rows:
         return base
-
-    # New vnstock4 format (icb_level and icb_name)
-    if "icb_level" in raw.columns and "icb_name" in raw.columns and "symbol" in raw.columns:
-        lookup = pd.DataFrame({"ticker": raw["symbol"].astype(str).str.upper().str.strip()}).drop_duplicates()
-        
-        sectors = raw[raw["icb_level"] == 2][["symbol", "icb_name"]].rename(columns={"symbol": "ticker", "icb_name": "sector"})
-        sectors["ticker"] = sectors["ticker"].astype(str).str.upper().str.strip()
-        
-        industries = raw[raw["icb_level"] == 4][["symbol", "icb_name"]].rename(columns={"symbol": "ticker", "icb_name": "industry"})
-        industries["ticker"] = industries["ticker"].astype(str).str.upper().str.strip()
-        
-        lookup = lookup.merge(sectors, on="ticker", how="left").merge(industries, on="ticker", how="left")
+    rows.sort(key=lambda q: q["period_end"])
+    keys = [int(q["period_end"][:4]) * 4 + (int(q["period_end"][5:7]) - 1) // 3 for q in rows]
+    n = len(rows)
+    ni = [q.get("net_income_parent") for q in rows]
+    ttm: list = [None] * n
+    for i in range(3, n):
+        win = ni[i - 3:i + 1]
+        if keys[i] - keys[i - 3] == 3 and all(v is not None for v in win):
+            ttm[i] = float(sum(win))
+    shares: list = [None] * n
+    last_shares = None
+    for i, q in enumerate(rows):                      # share count of the quarter, else the last known one
+        s = q.get("shares")
+        if s is not None and s > 0:
+            last_shares = float(s)
+        shares[i] = last_shares
+    i = n - 1
+    q = rows[i]
+    base.update(period_end=q["period_end"], published=q.get("published"),
+                ni_ttm=np.nan if ttm[i] is None else ttm[i],
+                equity_parent=np.nan if q.get("equity_parent") is None else float(q["equity_parent"]),
+                shares=np.nan if shares[i] is None else shares[i])
+    if shares[i] is not None and q.get("equity_parent") is not None:
+        base["bvps"] = float(q["equity_parent"]) / shares[i]
+    if ttm[i] is None:
+        base["eps_method"] = "no_ttm"                 # fewer than 4 consecutive profit quarters
+    elif shares[i] is None:
+        base["eps_method"] = "no_shares"
+    elif ttm[i] <= 0:
+        base["eps_method"] = "negative_ttm"           # loss-makers get no P/E, never a fabricated value
     else:
-        # Fallback for old flat format
-        cols = list(raw.columns)
-        cl   = [c.lower() for c in cols]
-        ticker_col   = next((cols[i] for i, c in enumerate(cl) if c in
-                             ("ticker", "symbol", "code", "stockcode")), None)
-        sector_col   = next((cols[i] for i, c in enumerate(cl) if any(p in c for p in
-                             ("sector", "linh_vuc", "icbname", "groupname", "icb_name"))), None)
-        industry_col = next((cols[i] for i, c in enumerate(cl) if any(p in c for p in
-                             ("industryname", "industry_name", "nganh", "industry")) and "code" not in c), None)
-        log.info(f"  Detected fallback columns → ticker='{ticker_col}' sector='{sector_col}' industry='{industry_col}'")
-
-        if ticker_col is None:
-            log.warning("Cannot detect ticker column. Sector map skipped.")
-            base["group"] = "Unknown"
-            mask = base["ticker"].isin(VINGROUP_TICKERS)
-            base.loc[mask, "group"] = VINGROUP_GROUP
-            return base
-
-        lookup = pd.DataFrame({"ticker": raw[ticker_col].astype(str).str.upper().str.strip()})
-        if sector_col:
-            lookup["sector"] = raw[sector_col].values
-        elif industry_col:
-            lookup["sector"] = raw[industry_col].values
-            
-        if industry_col:
-            lookup["industry"] = raw[industry_col].values
-            
-        lookup = lookup.drop_duplicates(subset="ticker", keep="first")
-
-    base = base.drop(columns=["sector", "industry"], errors="ignore")
-    base = base.merge(lookup, on="ticker", how="left")
-    for col in ("sector", "industry"):
-        if col not in base.columns: base[col] = "Unknown"
-        base[col] = base[col].fillna("Unknown")
-
-    base["group"] = base["sector"].copy()
-    mask = base["ticker"].isin(VINGROUP_TICKERS)
-    base.loc[mask, "group"] = VINGROUP_GROUP
-    log.info(f"Sector map done. Top groups: {base['group'].value_counts().head(4).to_dict()}")
+        base["eps_method"] = "ttm"
+        base["eps_ttm"] = ttm[i] / shares[i]
     return base
 
 
-# ── TTM EPS + BVPS extractor ─────────────────────────────────────────────────
-def _extract_ttm(ratio_df: pd.DataFrame, ticker: str) -> dict:
-    """
-    Extract trailing_eps, book_value_per_share, and shares from the ratio() format.
-    Handles both the new vnstock 4.0+ format (rows are items, columns are periods)
-    and the old format (rows are periods).
-    """
-    null = {"ticker": ticker, "eps_ttm": np.nan, "bvps": np.nan, "shares": np.nan,
-            "eps_method": "no_data", "fetched_date": str(date.today())}
-    if ratio_df is None or ratio_df.empty:
-        return null
-
-    eps_ttm = np.nan
-    bvps = np.nan
-    shares = np.nan
-
-    if "item_id" in ratio_df.columns:
-        # NEW vnstock format: rows are items, columns are periods (e.g. '2026-Q2')
-        period_cols = [c for c in ratio_df.columns if c not in ["item", "item_id"]]
-        if period_cols:
-            period_cols.sort(reverse=True)
-            latest_period = period_cols[0]
-
-            eps_row = ratio_df[ratio_df["item_id"] == "trailing_eps"]
-            if not eps_row.empty:
-                eps_ttm = pd.to_numeric(eps_row[latest_period].iloc[0], errors="coerce")
-
-            bvps_row = ratio_df[ratio_df["item_id"].isin(["book_value_per_share_bvps", "book_value_per_share"])]
-            if not bvps_row.empty:
-                bvps = pd.to_numeric(bvps_row[latest_period].iloc[0], errors="coerce")
-            
-            cap_row = ratio_df[ratio_df["item_id"] == "charter_capital"]
-            if not cap_row.empty:
-                cap_val = pd.to_numeric(cap_row[latest_period].iloc[0], errors="coerce")
-                if pd.notna(cap_val):
-                    shares = cap_val * 100_000_000
-    else:
-        # OLD vnstock format: rows are periods
-        if "period" in ratio_df.columns:
-            try:
-                ratio_df = (ratio_df
-                            .sort_values("period", ascending=False)
-                            .reset_index(drop=True))
-            except Exception:
-                pass
-
-        latest = ratio_df.iloc[0]
-        eps_ttm = pd.to_numeric(latest.get("trailing_eps", np.nan), errors="coerce")
-        bvps    = pd.to_numeric(latest.get("book_value_per_share", np.nan), errors="coerce")
-        cap_val = pd.to_numeric(latest.get("charter_capital", np.nan), errors="coerce")
-        if pd.notna(cap_val):
-            shares = cap_val * 100_000_000
-
-    if pd.isna(eps_ttm) or eps_ttm <= 0:
-        eps_method = "no_eps" if pd.isna(eps_ttm) else "negative_eps"
-        eps_ttm    = np.nan
-    else:
-        eps_method = "trailing_eps"
-
-    return {"ticker": ticker, "eps_ttm": eps_ttm, "bvps": bvps, "shares": shares,
-            "eps_method": eps_method, "fetched_date": str(date.today())}
-
-
-# ── Rate-limit detector ───────────────────────────────────────────────────────
-def _is_rate_limit(exc: Exception) -> bool:
-    msg = str(exc).lower()
-    return any(k in msg for k in ("429", "rate limit", "rate_limit",
-                                  "throttl", "too many request", "exceeded"))
-
-
-# ── Main fundamentals fetch ───────────────────────────────────────────────────
-def fetch_all_fundamentals(tickers: list[str]) -> pd.DataFrame:
-    """
-    Calls Fundamental().equity(ticker).ratio(lang='en') for each ticker.
-    Reads trailing_eps (TTM EPS) and book_value_per_share (BVPS) from the result.
-    """
-    from vnstock import Fundamental
-    fun     = Fundamental()
+def write_parquet(symbols: list[str], class_lookup: dict[str, dict], today: date) -> pd.DataFrame:
     records = []
-    n       = len(tickers)
-    null    = lambda t: {"ticker": t, "eps_ttm": np.nan, "bvps": np.nan,
-                         "eps_method": "failed", "fetched_date": str(date.today())}
-
-    for i, ticker in enumerate(tickers, 1):
-        success = False
-        for attempt in range(1, FUND_MAX_RETRIES + 1):
-            try:
-                ratio_df = fun.equity(ticker).ratio(lang="en")
-                records.append(_extract_ttm(ratio_df, ticker))
-                success = True
-                break
-            except Exception as exc:
-                if _is_rate_limit(exc):
-                    wait = FUND_RETRY_WAIT * attempt
-                    log.warning(f"  [{i}/{n}] {ticker} — rate limit "
-                                f"(attempt {attempt}). Sleeping {wait}s...")
-                    time.sleep(wait)
-                else:
-                    log.debug(f"  [{i}/{n}] {ticker} — attempt {attempt}: {exc}")
-                    if attempt < FUND_MAX_RETRIES:
-                        time.sleep(5)
-
-        if not success:
-            log.warning(f"  [{i}/{n}] {ticker} — gave up.")
-            records.append(null(ticker))
-
-        if i == 1 or i % 25 == 0:
-            done = sum(1 for r in records if not np.isnan(r.get("eps_ttm", np.nan)))
-            log.info(f"  Progress {i}/{n} | TTM EPS fetched: {done}")
-
-        time.sleep(FUND_BATCH_SLEEP)
-        if i % FUND_BATCH_EVERY == 0 and i < n:
-            log.info(f"  Batch pause after {i} — sleeping {FUND_BATCH_PAUSE}s...")
-            time.sleep(FUND_BATCH_PAUSE)
-
-    df         = pd.DataFrame(records).set_index("ticker")
-    valid_eps  = df["eps_ttm"].notna().sum()
-    valid_bvps = df["bvps"].notna().sum()
-
-    if "eps_method" in df.columns:
-        log.info(f"EPS method breakdown:\n{df['eps_method'].value_counts().to_string()}")
-
-    log.info(f"Fundamentals complete: {len(df)} tickers | "
-             f"TTM EPS: {valid_eps} ({valid_eps/len(df)*100:.0f}%) | "
-             f"BVPS: {valid_bvps} ({valid_bvps/len(df)*100:.0f}%)")
+    for sym in symbols:
+        j = read_json(C.FUND_DERIVED_DIR / f"{sym}.json") or {}
+        snap = latest_snapshot(sym, j.get("quarters", []), today)
+        cls = class_lookup.get(sym) or {}
+        snap.update(sector=cls.get("sector") or C.UNCLASSIFIED,
+                    industry=cls.get("industry") or "",
+                    group=cls.get("group") or C.UNCLASSIFIED)
+        records.append(snap)
+    df = pd.DataFrame(records, columns=PARQUET_COLS) if records else pd.DataFrame(columns=PARQUET_COLS)
+    write_parquet_if_changed(C.FUND_FILE, df)
     return df
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
-def main():
-    log.info("=== Weekly fundamentals refresh started ===")
-    register_vnstock()
+# ---------------------------------------------------------------- floor marker (one-off full re-download)
+def _marker_path() -> Path:
+    return C.MONITOR_DIR / "fundamentals_start.json"
 
-    tickers    = get_hose_tickers()
-    sector_map = get_sector_map(tickers)
-    funds      = fetch_all_fundamentals(tickers)
 
-    merged = funds.reset_index().merge(
-        sector_map[["ticker", "sector", "industry", "group"]],
-        on="ticker", how="left")
+def floor_marker() -> int | None:
+    m = read_json(_marker_path(), {}) or {}
+    return m.get("fundamentals_floor_year")
 
-    for col in ["sector", "industry", "group", "fetched_date", "eps_method"]:
-        if col in merged.columns:
-            merged[col] = merged[col].fillna("Unknown").astype(str)
 
-    merged.to_parquet(FUND_FILE, index=False)
-    log.info(f"Saved → {FUND_FILE}  ({len(merged)} rows)")
+def mark_floor() -> None:
+    m = read_json(_marker_path(), {}) or {}
+    m["fundamentals_floor_year"] = C.FUND_FLOOR_YEAR
+    m["fundamentals_downloaded_utc"] = utc_now_iso()
+    write_if_changed(_marker_path(), m)
 
-    missing_eps  = sorted(merged[merged["eps_ttm"].isna()]["ticker"].tolist())
-    missing_bvps = sorted(merged[merged["bvps"].isna()]["ticker"].tolist())
 
+# ---------------------------------------------------------------- main
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--full", action="store_true", help="re-download statement history to FUND_FLOOR_YEAR")
+    ap.add_argument("--symbols", default="", help="comma-separated subset")
+    ap.add_argument("--limit", type=int, default=0, help="first N symbols only (trial runs)")
+    ap.add_argument("--workers", type=int, default=C.MAX_WORKERS)
+    ap.add_argument("--rebuild-only", action="store_true", help="no API calls: rebuild derived files + parquet from stored statements")
+    ap.add_argument("--no-index-sectors", action="store_true", help="skip the sector-index API lookup for symbols missing from industry.csv")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    today = now_vn().date()
+    C.MONITOR_DIR.mkdir(parents=True, exist_ok=True)
+
+    # ---- offline rebuild mode -------------------------------------------------
+    if args.rebuild_only:
+        syms = sorted({p.stem for p in C.STATEMENTS_DIR.glob("*.json")} | {p.stem for p in C.FUND_DERIVED_DIR.glob("*.json")})
+        if not syms:
+            log.error("nothing stored in %s / %s - run without --rebuild-only first", C.STATEMENTS_DIR, C.FUND_DERIVED_DIR)
+            return 2
+        cls = load_classification(tickers=syms)
+        miss: Counter = Counter()
+        built = 0
+        for sym in syms:
+            if not (C.STATEMENTS_DIR / f"{sym}.json").exists():
+                miss["no_statements"] += 1
+                continue
+            built += 1
+            for m in rebuild_symbol(sym):
+                miss[m] += 1
+        derived = sorted(p.stem for p in C.FUND_DERIVED_DIR.glob("*.json"))
+        df = write_parquet(derived, cls.set_index("symbol").to_dict("index"), today)
+        info = {"rebuilt": built, "missing_latest": dict(miss)}
+        write_if_changed(C.MONITOR_DIR / "fundamentals_status.json",
+                         {"updated_at": utc_now_iso(), "mode": "rebuild_only", "universe": len(derived), **info,
+                          "valid_eps": int(df["eps_ttm"].notna().sum()), "valid_bvps": int(df["bvps"].notna().sum())})
+        log.info("rebuild-only: %s | parquet rows %d | valid EPS %d | valid BVPS %d",
+                 info, len(df), df["eps_ttm"].notna().sum(), df["bvps"].notna().sum())
+        return 0
+
+    # ---- universe ---------------------------------------------------------------
+    client = FundamentalsClient()
+    try:
+        stocks = client.list_stocks(exchange=C.EXCHANGE)
+    except YuantaAPIError as e:
+        log.error("FATAL: cannot list %s stocks: %s", C.EXCHANGE, e)
+        return 2
+    type_counts = Counter(str(s["type"]) for s in stocks)
+    syms = sorted({s["symbol"] for s in stocks if s["type"] in C.EQUITY_SYMBOL_TYPES})
+    log.info("universe: %d listed symbols on %s (types=%s) -> %d equities", len(stocks), C.EXCHANGE, dict(type_counts), len(syms))
+    if not syms:
+        log.error("FATAL: no equities in the exchange list")
+        return 2
+    if args.symbols:
+        want = {s.strip().upper() for s in args.symbols.split(",") if s.strip()}
+        syms = [s for s in syms if s in want] or sorted(want)
+    if args.limit:
+        syms = syms[:args.limit]
+
+    # ---- classification (sector / industry / group) ------------------------------
+    derived_syms = sorted(p.stem for p in C.FUND_DERIVED_DIR.glob("*.json")) if C.FUND_DERIVED_DIR.exists() else []
+    parquet_syms = sorted(set(syms) | set(derived_syms))
+    cls = load_classification(client=None if args.no_index_sectors else client, tickers=parquet_syms)
+    class_lookup = cls.set_index("symbol").to_dict("index")
+    log.info("classification: %d symbols | group counts (top 6): %s", len(cls),
+             cls["group"].value_counts().head(6).to_dict())
+
+    # ---- one-off full re-download when the floor year moved earlier ---------------
+    fm = floor_marker()
+    if not args.symbols and not args.full and (fm is None or fm > C.FUND_FLOOR_YEAR):
+        log.info("statement floor moved to %s -> one full re-download", C.FUND_FLOOR_YEAR)
+        args.full = True
+
+    # ---- download -----------------------------------------------------------------
+    checked = read_json(C.MONITOR_DIR / "fundamentals_checked.json", {}) or {}
+    results: list[Result] = []
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+        futs = [ex.submit(sync_symbol, client, s, today, args.full, checked) for s in syms]
+        for i, f in enumerate(as_completed(futs), 1):
+            r = f.result()
+            results.append(r)
+            if i % 50 == 0:
+                log.info("progress %d/%d (%.0fs)", i, len(syms), time.time() - t0)
+    counts = Counter(r.status for r in results)
+    for r in results:
+        if r.status in ("updated", "unchanged", "empty", "failed"):
+            checked[r.symbol] = today.isoformat()
+    write_if_changed(C.MONITOR_DIR / "fundamentals_checked.json", dict(sorted(checked.items())))
+
+    # ---- derived files + parquet ---------------------------------------------------
+    miss: Counter = Counter()
+    for sym in parquet_syms:
+        if (C.STATEMENTS_DIR / f"{sym}.json").exists():
+            for m in rebuild_symbol(sym):
+                miss[m] += 1
+    df = write_parquet(parquet_syms, class_lookup, today)
+
+    suspect = sum(looks_cumulative((read_json(C.FUND_DERIVED_DIR / f"{s}.json") or {}).get("quarters", []))
+                  for s in parquet_syms if (C.FUND_DERIVED_DIR / f"{s}.json").exists())
+    fails = sorted(({"symbol": r.symbol, "error": r.error} for r in results if r.status == "failed"), key=lambda x: x["symbol"])
+    status = {"updated_at": utc_now_iso(), "mode": "full" if args.full else "incremental",
+              "universe": len(syms), "results": dict(counts),
+              "missing_latest_fields": dict(miss), "suspect_cumulative": suspect,
+              "valid_eps": int(df["eps_ttm"].notna().sum()), "valid_bvps": int(df["bvps"].notna().sum()),
+              "valid_shares": int(df["shares"].notna().sum()),
+              "eps_method_breakdown": df["eps_method"].value_counts().to_dict(),
+              "failed_list": fails[:100], "elapsed_s": round(time.time() - t0, 1)}
+    write_if_changed(C.MONITOR_DIR / "fundamentals_status.json", status)
+
+    missing_eps = sorted(df[df["eps_ttm"].isna()]["ticker"].tolist())
+    missing_bvps = sorted(df[df["bvps"].isna()]["ticker"].tolist())
+    log.info("results %s | missing latest fields %s | suspect cumulative %d | %.0fs",
+             dict(counts), dict(miss), suspect, time.time() - t0)
+    log.info("parquet: %d rows | valid EPS %d | valid BVPS %d | valid shares %d",
+             len(df), status["valid_eps"], status["valid_bvps"], status["valid_shares"])
     if missing_eps:
-        log.warning(f"MISSING TTM EPS ({len(missing_eps)}): {', '.join(missing_eps)}")
-    else:
-        log.info("All tickers have valid TTM EPS ✓")
-
+        log.warning("MISSING TTM EPS (%d): %s", len(missing_eps), ", ".join(missing_eps))
     if missing_bvps:
-        log.warning(f"MISSING BVPS ({len(missing_bvps)}): {', '.join(missing_bvps)}")
-    else:
-        log.info("All tickers have valid BVPS ✓")
+        log.warning("MISSING BVPS (%d): %s", len(missing_bvps), ", ".join(missing_bvps))
+    for f in fails[:10]:
+        log.error("failure: %s -> %s", f["symbol"], f["error"])
 
-    log.info("=== Weekly fundamentals refresh complete ===")
+    if args.full and not args.symbols and not args.limit and counts["failed"] <= 0.05 * max(len(syms), 1):
+        mark_floor()
+    ok = counts["updated"] + counts["unchanged"] + counts["up_to_date"] + counts["skipped_recent"]
+    if ok == 0:
+        return 2
+    attempted = max(len(syms) - counts["up_to_date"] - counts["skipped_recent"], 1)
+    return 1 if counts["failed"] / attempted > 0.2 else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
