@@ -71,8 +71,13 @@ class FakeStatementClient:
         return {"title": {"data": title}, "detail": [{"report_component_name_en": "X", "data": data}]}
 
     # universe / sector-index calls used by fetch_fundamentals
+    FAKE_LISTINGS = {"HSX": ("AAA", "BBB"), "HNX": ("CCC",), "UPCOM": ("DDD",)}
+
     def list_stocks(self, exchange=None, index_code=None):
-        return [{"symbol": s, "exchange": exchange, "type": "ST"} for s in ("AAA", "BBB", "CCC")]
+        if index_code is not None:                      # sector-index lookup: legacy shape
+            return [{"symbol": s, "exchange": None, "type": "ST"} for s in ("AAA", "BBB", "CCC")]
+        return [{"symbol": s, "exchange": exchange, "type": "ST"}
+                for s in self.FAKE_LISTINGS.get(exchange, ())]
 
 
 # ------------------------------------------------------------------ fake history API

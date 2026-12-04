@@ -17,10 +17,10 @@ required.** Everything is stored as parquet / JSON / CSV inside this repository.
 
 ```mermaid
 flowchart TD
-    subgraph WEEKLY["🔄 Weekly Fundamentals — Sunday 01:00 UTC"]
+    subgraph WEEKLY["🔄 Fundamentals Refresh — Mon–Fri 12:00 UTC (incremental)"]
         direction TB
         W1["<b>fetch_fundamentals.py</b>"]
-        W2["list_stock_info?exchange=HSX\n→ ~400 tickers\nICB sector / industry from local CSVs"]
+        W2["list_stock_info?exchange=HSX,HNX,UPCOM\n→ ~1500 tickers stored\nICB sector / industry from local CSVs"]
         W3["financial_statement report API\nKQKD + CDKT, 5-quarter windows\nwalked back to FUND_FLOOR_YEAR\n→ data/statements/<TICKER>.json"]
         W4["TTM EPS = 4 consecutive quarters\nBVPS = latest equity / shares\nshares = contributed capital / 10,000\n→ data/fundamentals.parquet"]
         W1 --> W2 --> W3 --> W4
@@ -40,7 +40,7 @@ flowchart TD
         P["<b>build_dashboard.py</b>\ndocs/index.html · docs/index-vi.html\ndocs/data_latest.json · docs/data_latest_vi.json"]
     end
 
-    W4 -- "cached EPS / BVPS\n(updated weekly)" --> D3
+    W4 -- "cached EPS / BVPS\n(refreshed daily)" --> D3
     D5 --> P
 ```
 
@@ -84,7 +84,7 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 ├── .github/
 │   └── workflows/
 │       ├── daily_pe_pb.yml             # Mon–Fri 09:05 UTC (16:05 ICT)
-│       ├── weekly_fundamentals.yml     # Sunday 01:00 UTC
+│       ├── fundamentals_refresh.yml    # Mon–Fri 12:00 UTC, incremental
 │       ├── backfill_history.yml        # manual: 5-year history rebuild
 │       └── deploy_pages.yml            # publishes docs/ to GitHub Pages
 │
@@ -97,18 +97,18 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 │   ├── classification.py               # ICB sector / industry / group from local CSVs
 │   ├── metrics.py                      # TTM EPS, P/E, P/B, guardrails, sector aggregation
 │   ├── store.py                        # parquet / JSON IO with change detection
-│   ├── fetch_fundamentals.py           # weekly: universe → statements → derived JSON → parquet
+│   ├── fetch_fundamentals.py           # daily: universe → statements → derived JSON → parquet
 │   ├── daily_compute.py                # daily: close → PE/PB → sector agg → history
 │   ├── backfill_5y_history.py          # manual: full-window history rebuild
 │   ├── recompute_point_in_time_history.py  # manual: no-look-ahead restatement of history
 │   ├── probe.py                        # connectivity probe for every endpoint (run first when a job fails)
-│   ├── generate_summary.py             # weekly markdown summary of fundamentals coverage
+│   ├── generate_summary.py             # markdown summary of fundamentals coverage
 │   └── build_dashboard.py              # daily: parquet → docs/ (EN + VI dashboards)
 │
 ├── tests/                              # pytest suite — no network needed
 │
 ├── data/
-│   ├── fundamentals.parquet            # EPS, BVPS, shares, sector per ticker (weekly)
+│   ├── fundamentals.parquet            # EPS, BVPS, shares, sector per ticker (daily; + exchange column)
 │   ├── ticker_history.parquet          # daily PE/PB per ticker  (appended)
 │   ├── sector_history.parquet          # daily sector aggregates (appended)
 │   ├── daily/
@@ -133,10 +133,16 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 
 | Data | Endpoint / file | Frequency | Script |
 |------|-----------------|-----------|--------|
-| Ticker universe | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?exchange=HSX` | Weekly | `fetch_fundamentals.py` |
-| Sector / ICB group | local `industry.csv` (+ sector-index lookup fallback) | Weekly | `classification.py` |
-| Quarterly statements | `POST/GET https://ysradarapi.*/api/v3/vietstock/financial_statement/report` (`KQKD`, `CDKT`) | Weekly | `statements.py` |
-| Shares outstanding | contributed-capital line inside the balance sheet | Weekly | `fetch_fundamentals.py` |
+| Ticker universe | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?exchange=HSX\|HNX\|UPCOM` | Daily | `fetch_fundamentals.py` |
+| Sector / ICB group | local `industry.csv` (+ sector-index lookup fallback) | Daily | `classification.py` |
+| Quarterly statements | `POST/GET https://ysradarapi.*/api/v3/vietstock/financial_statement/report` (`KQKD`, `CDKT`) | Daily | `statements.py` |
+| Shares outstanding | contributed-capital line inside the balance sheet | Daily | `fetch_fundamentals.py` |
+
+**Coverage:** statements and derived fundamentals are stored for all three markets
+(~1500 tickers, `fundamentals.parquet` carries an `exchange` column), while the daily
+price sync, `data/ticker_history.parquet`, `data/sector_history.parquet` and both
+dashboards stay **HOSE-only** (`config.SNAPSHOT_EXCHANGES = {"HSX"}`). Non-HOSE stocks
+without an `industry.csv` entry are labelled `Unclassified`.
 | Daily close price | `GET {BASE}/v2/tradingview/history` (thousand VND, vendor-adjusted) | Daily | `daily_compute.py` |
 
 Prices are returned in **thousand VND** and are dividend/bonus-share adjusted by the vendor.
@@ -196,7 +202,7 @@ Secrets and variables → Actions*, it can be deleted.
 ### 4 — First manual run (in order)
 
 ```
-Actions → 🔄 Weekly Fundamentals Refresh → Run workflow   (first run downloads full statement history; allow ~30–60 min)
+Actions → 🔄 Fundamentals Refresh → Run workflow   (first run downloads full statement history for ~1500 tickers; allow ~2–4 h)
 Actions → 📊 Daily P/E & P/B Update      → Run workflow   (wait ~3 min)
 ```
 
@@ -234,7 +240,7 @@ python scripts/recompute_point_in_time_history.py        # strict no-look-ahead 
 ```
 
 Each job writes a status file to `data/monitor/` (`daily_status.json`,
-`weekly_status.json`, `backfill_status.json`, `point_in_time_status.json`) which is
+`fundamentals_status.json`, `backfill_status.json`, `point_in_time_status.json`) which is
 committed by the workflow for observability.
 
 ---

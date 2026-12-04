@@ -107,3 +107,24 @@ def test_pit_recompute_age_gate_blanks_old_filings(data_dir):
     assert pd.isna(hist.iloc[0]["pe"]) and pd.isna(hist.iloc[0]["pb"])   # filing too old -> blanked
     st = read_json(data_dir / "monitor" / "point_in_time_status.json")
     assert st["stale_filings"] == ["AAA"]
+
+
+def test_backfill_skips_non_hose_exchanges(data_dir, monkeypatch):
+    """Statements cover all markets; price history (and the dashboard) stays HOSE-only."""
+    _fund(data_dir / "fundamentals.parquet", [
+        {"ticker": "AAA", "eps_ttm": 5000.0, "bvps": 25000.0, "shares": 1e6, "eps_method": "ttm",
+         "fetched_date": "2026-11-30", "sector": "S", "industry": "", "group": "S",
+         "published": "2026-10-30", "exchange": "HSX"},
+        {"ticker": "CCC", "eps_ttm": 4000.0, "bvps": 20000.0, "shares": 2e6, "eps_method": "ttm",
+         "fetched_date": "2026-11-30", "sector": "S", "industry": "", "group": "S",
+         "published": "2026-10-30", "exchange": "HNX"},
+    ])
+    days = trading_days(date(2026, 11, 2), 5)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fake = FakeHistoryClient({"AAA": bars(50.0), "CCC": bars(30.0)})
+    monkeypatch.setattr(bf, "YuantaClient", lambda *a, **k: fake)
+    assert bf.main([]) == 0
+    hist = pd.read_parquet(data_dir / "ticker_history.parquet")
+    assert set(hist["ticker"]) == {"AAA"}          # HNX stored in fundamentals, absent from history
+    st = read_json(data_dir / "monitor" / "backfill_status.json")
+    assert st["tickers_with_data"] == 1

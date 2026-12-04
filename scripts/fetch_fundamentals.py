@@ -66,7 +66,8 @@ from scripts.yuanta_api import YuantaAPIError, YuantaClient, now_vn
 log = logging.getLogger("fundamentals")
 
 PARQUET_COLS = ["ticker", "eps_ttm", "bvps", "shares", "eps_method", "fetched_date",
-                "sector", "industry", "group", "period_end", "published", "ni_ttm", "equity_parent"]
+                "sector", "industry", "group", "period_end", "published", "ni_ttm", "equity_parent",
+                "exchange"]
 
 
 # ---------------------------------------------------------------- statements -> quarter records
@@ -135,12 +136,14 @@ def looks_cumulative(quarters: list[dict]) -> bool:
 
 
 # ---------------------------------------------------------------- derived per-symbol file
-def rebuild_symbol(sym: str, stmt: dict | None = None) -> tuple[str, ...]:
+def rebuild_symbol(sym: str, stmt: dict | None = None, exchange: str = "") -> tuple[str, ...]:
     """Derive data/fundamentals/<SYM>.json from data/statements/<SYM>.json. No API calls, so
     label-matching or date fixes apply to the whole history instantly. Returns the fields the
     LATEST quarter is missing."""
     stmt_path = C.STATEMENTS_DIR / f"{sym}.json"
     stmt = stmt if stmt is not None else read_json(stmt_path)
+    old_derived = read_json(C.FUND_DERIVED_DIR / f"{sym}.json") or {}
+    exchange = exchange or old_derived.get("exchange", "")
     if not stmt or not stmt.get("periods"):
         return ("no_statements",)
     healed = False
@@ -158,6 +161,7 @@ def rebuild_symbol(sym: str, stmt: dict | None = None) -> tuple[str, ...]:
         return ("net_income_parent", "equity_parent", "shares")
     write_if_changed(C.FUND_DERIVED_DIR / f"{sym}.json", {
         "symbol": sym,
+        "exchange": exchange,
         "basis": "as returned by the statement API (consolidated vs separate not verified)",
         "published_basis": "API filing date when provided, otherwise assumed: period end + regulatory deadline",
         "unit": "VND", "sources": sources, "quarters": quarters})
@@ -173,7 +177,8 @@ class Result:
     missing: tuple = ()    # fields absent in the latest stored quarter
 
 
-def sync_symbol(client, sym: str, today: date, full: bool = False, checked: dict | None = None) -> Result:
+def sync_symbol(client, sym: str, today: date, full: bool = False, checked: dict | None = None,
+                exchange: str = "") -> Result:
     """Download (or refresh) one symbol's statements, then rebuild its derived file."""
     stmt_path = C.STATEMENTS_DIR / f"{sym}.json"
     path = C.FUND_DERIVED_DIR / f"{sym}.json"
@@ -198,7 +203,7 @@ def sync_symbol(client, sym: str, today: date, full: bool = False, checked: dict
             return Result(sym, "empty")
         stmt = merge_statements(read_json(stmt_path) or {}, build_statements(rows))
         changed = write_if_changed(stmt_path, {"symbol": sym, "unit": "VND million (ratios as provided)", **stmt})
-        missing = rebuild_symbol(sym, stmt)
+        missing = rebuild_symbol(sym, stmt, exchange)
         return Result(sym, "updated" if changed else "unchanged", missing=missing)
     except (YuantaAPIError, OSError, KeyError, ValueError) as e:
         return Result(sym, "failed", error=str(e)[:300])
@@ -255,15 +260,18 @@ def latest_snapshot(sym: str, quarters: list[dict], today: date) -> dict:
     return base
 
 
-def write_parquet(symbols: list[str], class_lookup: dict[str, dict], today: date) -> pd.DataFrame:
+def write_parquet(symbols: list[str], class_lookup: dict[str, dict], today: date,
+                  exchange_of: dict[str, str] | None = None) -> pd.DataFrame:
     records = []
+    exchange_of = exchange_of or {}
     for sym in symbols:
         j = read_json(C.FUND_DERIVED_DIR / f"{sym}.json") or {}
         snap = latest_snapshot(sym, j.get("quarters", []), today)
         cls = class_lookup.get(sym) or {}
         snap.update(sector=cls.get("sector") or C.UNCLASSIFIED,
                     industry=cls.get("industry") or "",
-                    group=cls.get("group") or C.UNCLASSIFIED)
+                    group=cls.get("group") or C.UNCLASSIFIED,
+                    exchange=j.get("exchange") or exchange_of.get(sym, ""))
         records.append(snap)
     df = pd.DataFrame(records, columns=PARQUET_COLS) if records else pd.DataFrame(columns=PARQUET_COLS)
     write_parquet_if_changed(C.FUND_FILE, df)
@@ -296,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=C.MAX_WORKERS)
     ap.add_argument("--rebuild-only", action="store_true", help="no API calls: rebuild derived files + parquet from stored statements")
     ap.add_argument("--no-index-sectors", action="store_true", help="skip the sector-index API lookup for symbols missing from industry.csv")
+    ap.add_argument("--exchanges", default="", help="comma-separated exchange codes (default: config.EXCHANGES = HSX,HNX,UPCOM)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
     if hasattr(sys.stdout, "reconfigure"):
@@ -330,18 +339,30 @@ def main(argv: list[str] | None = None) -> int:
                  info, len(df), df["eps_ttm"].notna().sum(), df["bvps"].notna().sum())
         return 0
 
-    # ---- universe ---------------------------------------------------------------
+    # ---- universe (every market whose statements we store) -----------------------
+    ex_list = [e.strip().upper() for e in (args.exchanges.split(",") if args.exchanges else C.EXCHANGES) if e.strip()]
     client = FundamentalsClient()
-    try:
-        stocks = client.list_stocks(exchange=C.EXCHANGE)
-    except YuantaAPIError as e:
-        log.error("FATAL: cannot list %s stocks: %s", C.EXCHANGE, e)
-        return 2
+    stocks, exchange_of, per_exchange, dead = [], {}, Counter(), []
+    for ex in ex_list:
+        try:
+            listed = client.list_stocks(exchange=ex)
+        except YuantaAPIError as e:
+            log.error("cannot list %s stocks: %s", ex, e)
+            dead.append(ex)
+            continue
+        for s in listed:
+            if s["type"] not in C.EQUITY_SYMBOL_TYPES:
+                continue
+            sym = s["symbol"]
+            exchange_of.setdefault(sym, ex)
+            per_exchange[ex] += 1
+        stocks += listed
     type_counts = Counter(str(s["type"]) for s in stocks)
-    syms = sorted({s["symbol"] for s in stocks if s["type"] in C.EQUITY_SYMBOL_TYPES})
-    log.info("universe: %d listed symbols on %s (types=%s) -> %d equities", len(stocks), C.EXCHANGE, dict(type_counts), len(syms))
+    syms = sorted(exchange_of)
+    log.info("universe: %d listed symbols across %s (types=%s) -> %d equities %s",
+             len(stocks), ex_list, dict(type_counts), len(syms), dict(per_exchange))
     if not syms:
-        log.error("FATAL: no equities in the exchange list")
+        log.error("FATAL: no equities in the exchange list%s", f" (dead: {dead})" if dead else "")
         return 2
     if args.symbols:
         want = {s.strip().upper() for s in args.symbols.split(",") if s.strip()}
@@ -368,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     results: list[Result] = []
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        futs = [ex.submit(sync_symbol, client, s, today, args.full, checked) for s in syms]
+        futs = [ex.submit(sync_symbol, client, s, today, args.full, checked, exchange_of.get(s, "")) for s in syms]
         for i, f in enumerate(as_completed(futs), 1):
             r = f.result()
             results.append(r)
@@ -386,13 +407,14 @@ def main(argv: list[str] | None = None) -> int:
         if (C.STATEMENTS_DIR / f"{sym}.json").exists():
             for m in rebuild_symbol(sym):
                 miss[m] += 1
-    df = write_parquet(parquet_syms, class_lookup, today)
+    df = write_parquet(parquet_syms, class_lookup, today, exchange_of)
 
     suspect = sum(looks_cumulative((read_json(C.FUND_DERIVED_DIR / f"{s}.json") or {}).get("quarters", []))
                   for s in parquet_syms if (C.FUND_DERIVED_DIR / f"{s}.json").exists())
     fails = sorted(({"symbol": r.symbol, "error": r.error} for r in results if r.status == "failed"), key=lambda x: x["symbol"])
     status = {"updated_at": utc_now_iso(), "mode": "full" if args.full else "incremental",
-              "universe": len(syms), "results": dict(counts),
+              "universe": len(syms), "exchanges": ex_list, "universe_per_exchange": dict(per_exchange),
+              "dead_exchanges": dead, "results": dict(counts),
               "missing_latest_fields": dict(miss), "suspect_cumulative": suspect,
               "valid_eps": int(df["eps_ttm"].notna().sum()), "valid_bvps": int(df["bvps"].notna().sum()),
               "valid_shares": int(df["shares"].notna().sum()),

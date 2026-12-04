@@ -25,6 +25,11 @@ VINGROUP_TICKERS = ["VIC", "VHM", "VRE", "VPL"]
 VINGROUP_GROUP = "Vingroup Ecosystem"
 EXCHANGE = "HSX"                 # API exchange code; HSX == HOSE
 EXCHANGE_LABEL = "HOSE"
+# Statements are stored for every market (the sibling collector covers all three); the
+# daily snapshot, history and dashboard stay limited to SNAPSHOT_EXCHANGES.
+EXCHANGES = ["HSX", "HNX", "UPCOM"]
+EXCHANGE_LABELS = {"HSX": "HOSE", "HNX": "HNX", "UPCOM": "UPCOM"}
+SNAPSHOT_EXCHANGES = {"HSX"}     # exchanges whose stocks reach data/daily, history and docs/
 EQUITY_SYMBOL_TYPES = {"ST"}     # SymbolType values treated as ordinary equities
 BENCHMARK = "VNINDEX"            # its last bar defines the latest trading session
 
