@@ -1,0 +1,152 @@
+# tests/test_daily_compute.py
+import json
+from datetime import date, datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from scripts import config as C
+from scripts import daily_compute as dc
+from scripts.store import write_parquet_if_changed
+from scripts.yuanta_api import YuantaAPIError
+
+from .conftest import FakeHistoryClient, trading_days
+
+
+# ---------------------------------------------------------------- helpers
+def test_bars_to_close_frame_scales_thousand_vnd():
+    days = trading_days(date(2026, 11, 2), 3)
+    bars = [{"date": d, "o": 50.0, "h": 51.0, "l": 49.0, "c": 50.5, "v": 100} for d in days]
+    bars.append({"date": days[1], "o": 1, "h": 1, "l": 1, "c": 60.0, "v": 1})          # duplicate: last wins
+    bars.append({"date": days[2], "o": None, "h": None, "l": None, "c": None, "v": 1})  # dropped
+    f = dc.bars_to_close_frame(bars)
+    assert len(f) == 3                                                                 # 3 distinct dates survive
+    assert f.loc[pd.Timestamp(days[0]), "close"] == 50500.0                            # x PRICE_UNIT_VND
+    assert f.loc[pd.Timestamp(days[1]), "close"] == 60000.0                            # duplicate: last wins
+    assert f.loc[pd.Timestamp(days[2]), "close"] == 50500.0                            # None bar dropped, original kept
+
+
+def test_latest_session_respects_session_final_cutoff():
+    days = trading_days(date(2026, 11, 30), 5)          # Mon 30.11 .. Fri 4.12
+    bars = [{"date": d, "o": 1, "h": 1, "l": 1, "c": 1, "v": 1} for d in days]
+    fake = FakeHistoryClient({"VNINDEX": bars})
+    morning = datetime(2026, 12, 4, 10, 0, tzinfo=C.TZ)   # mid-session: today's bar must be dropped
+    assert dc.latest_session(fake, morning) == date(2026, 12, 3)
+    afternoon = datetime(2026, 12, 4, 16, 0, tzinfo=C.TZ)
+    assert dc.latest_session(fake, afternoon) == date(2026, 12, 4)
+    with pytest.raises(YuantaAPIError):
+        dc.latest_session(FakeHistoryClient({"VNINDEX": []}), afternoon)
+
+
+# ---------------------------------------------------------------- sync_symbol
+def _stored(closes: dict):
+    idx = pd.to_datetime(list(closes))
+    return pd.DataFrame({"close": list(closes.values())}, index=idx)
+
+
+def test_sync_symbol_updated_appends_only_new_dates():
+    days = trading_days(date(2026, 11, 23), 6)           # Mon..Mon
+    stored = _stored({d: 50000.0 for d in days[:3]})
+    bars = [{"date": d, "o": 50.0, "h": 51, "l": 49, "c": 50.0, "v": 1} for d in days]
+    fake = FakeHistoryClient({"XXX": bars})
+    r = dc.sync_symbol(fake, "XXX", stored, datetime(2026, 12, 1, 16, 0, tzinfo=C.TZ),
+                       days[-1], True, days[0] - timedelta(days=400))
+    assert r.status == "updated" and len(r.rows) == 3     # only the dates not stored yet
+    assert list(r.rows.index.date) == days[3:]
+    assert (r.rows["close"] == 50000.0).all()
+
+
+def test_sync_symbol_detects_adjustment_and_refetches_everything():
+    days = trading_days(date(2026, 11, 23), 4)
+    stored = _stored({d: 50000.0 for d in days})
+    scaled = [{"date": d, "o": 45.0, "h": 46, "l": 44, "c": 45.0, "v": 1} for d in days]   # 10% off
+    fake = FakeHistoryClient({"XXX": scaled})
+    r = dc.sync_symbol(fake, "XXX", stored, datetime(2026, 12, 1, 16, 0, tzinfo=C.TZ),
+                       days[-1], True, days[0] - timedelta(days=400))
+    assert r.status == "adjusted" and len(r.rows) == 4     # full series replaces the stored one
+    assert len(fake.history_calls) == 2                    # overlap fetch + full re-download
+
+
+def test_sync_symbol_states():
+    days = trading_days(date(2026, 11, 23), 3)
+    now = datetime(2026, 12, 1, 16, 0, tzinfo=C.TZ)
+    start = days[0] - timedelta(days=400)
+    same = [{"date": d, "o": 50.0, "h": 51, "l": 49, "c": 50.0, "v": 1} for d in days]
+    stored = _stored({d: 50000.0 for d in days})
+    fake = FakeHistoryClient({"XXX": same})
+    assert dc.sync_symbol(fake, "XXX", stored, now, days[-1], True, start).status == "up_to_date"
+    assert dc.sync_symbol(fake, "XXX", stored, now, days[-1] + timedelta(days=3), True, start).status == "no_session_bar"
+    assert dc.sync_symbol(fake, "XXX", None, now, days[-1], True, start).status == "updated"
+    assert dc.sync_symbol(FakeHistoryClient({}), "XXX", None, now, days[-1], True, start).status == "empty"
+    assert dc.sync_symbol(FakeHistoryClient({}), "XXX", stored, now, days[-1], True, start).status == "unchanged"
+
+    class Boom:
+        def history(self, *a, **k):
+            raise YuantaAPIError("offline")
+    r = dc.sync_symbol(Boom(), "XXX", None, now, days[-1], True, start)
+    assert r.status == "failed" and "offline" in r.error
+
+
+# ---------------------------------------------------------------- end to end
+def _fund_parquet(path):
+    df = pd.DataFrame([
+        {"ticker": "AAA", "eps_ttm": 5000.0, "bvps": 25000.0, "shares": 1e6, "eps_method": "ttm",
+         "fetched_date": "2026-11-30", "sector": "Ngân hàng", "industry": "Ngân hàng", "group": "Ngân hàng",
+         "period_end": "2026-09-30", "published": "2026-10-30", "ni_ttm": 5e9, "equity_parent": 2.5e10},
+        {"ticker": "BBB", "eps_ttm": np.nan, "bvps": 10000.0, "shares": 2e6, "eps_method": "negative_ttm",
+         "fetched_date": "2026-11-30", "sector": "Bất động sản", "industry": "Bất động sản", "group": "Bất động sản",
+         "period_end": "2026-09-30", "published": "2026-10-30", "ni_ttm": -1e9, "equity_parent": 2e10},
+        {"ticker": "CCC", "eps_ttm": 1000.0, "bvps": 5000.0, "shares": 1e6, "eps_method": "ttm",
+         "fetched_date": "2026-11-30", "sector": "Hóa chất", "industry": "Hóa chất", "group": "Hóa chất",
+         "period_end": "2024-06-30", "published": "2024-08-15", "ni_ttm": 1e9, "equity_parent": 5e9},
+    ])
+    write_parquet_if_changed(path, df)
+
+
+def test_daily_end_to_end(data_dir, monkeypatch):
+    days = trading_days(date(2026, 11, 23), 6)           # Mon 23.11 .. Mon 30.11 (session = last)
+    session = days[-1]
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fake = FakeHistoryClient({
+        "VNINDEX": bars(1600.0),
+        "AAA": bars(50.0),                                # trades on the session date
+        "BBB": bars(30.0)[:-1],                           # suspended on the session date
+        "CCC": bars(10.0),                                # stale filing -> ratios blanked
+    }, stocks=[{"symbol": s, "exchange": "HSX", "type": "ST"} for s in ("AAA", "BBB", "CCC")])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+
+    assert dc.main([]) == 0
+    hist = pd.read_parquet(data_dir / "ticker_history.parquet")
+    sess_rows = hist[hist["date"] == pd.Timestamp(session)].set_index("ticker")
+    assert "AAA" in sess_rows.index and "BBB" not in sess_rows.index       # no bar -> no row
+    aaa = sess_rows.loc["AAA"]
+    assert aaa["close"] == 50000.0 and aaa["pe"] == 10.0 and aaa["pb"] == 2.0
+    assert aaa["sector"] == "Ngân hàng" and aaa["shares"] == 1e6
+    ccc = sess_rows.loc["CCC"]
+    assert pd.isna(ccc["pe"]) and pd.isna(ccc["pb"])                       # filing older than 400 days
+    bbb = hist[hist["ticker"] == "BBB"]
+    assert bbb["date"].max() == pd.Timestamp(days[-2])                     # history stops before the session
+
+    sect = pd.read_parquet(data_dir / "sector_history.parquet")
+    groups = set(sect[sect["date"] == pd.Timestamp(session)]["group"])
+    assert {"VN-Index", "Ngân hàng", "Hóa chất"} <= groups
+
+    csv = data_dir / "daily" / f"pe_pb_{session.isoformat()}.csv"
+    assert csv.exists()
+    head = csv.read_text(encoding="utf-8").splitlines()[0]
+    assert head == ";".join(C.SNAPSHOT_COLS)
+
+    st = json.loads((data_dir / "monitor" / "daily_status.json").read_text())
+    assert st["session"] == session.isoformat() and st["snapshot_rows"] == 2
+
+    # second run on the same day: no new session -> exit 0 without touching anything
+    before = (data_dir / "ticker_history.parquet").read_bytes()
+    assert dc.main([]) == 0
+    assert (data_dir / "ticker_history.parquet").read_bytes() == before
+
+    # --force recomputes the same session
+    assert dc.main(["--force"]) == 0
+    hist2 = pd.read_parquet(data_dir / "ticker_history.parquet")
+    assert len(hist2) == len(hist)

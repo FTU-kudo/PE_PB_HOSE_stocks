@@ -1,189 +1,199 @@
-#!/usr/bin/env python3
+# scripts/recompute_point_in_time_history.py
+"""Recompute P/E & P/B across the stored price history using POINT-IN-TIME filings. No API calls.
+
+For every trading day of data/ticker_history.parquet the ratios use only filings whose
+publication date is <= that day — no look-ahead, no back-filling with later values:
+
+  * a filing becomes usable on its `published` date (real date if the API ever provides one,
+    otherwise the assumed deadline: quarter end + PUBLISH_LAG_DAYS);
+  * EPS = TTM net profit attributable to the parent (sum of four CONSECUTIVE single quarters)
+    / shares outstanding, published only when TTM > 0;
+  * BVPS = parent equity / shares outstanding;
+  * both come from data/fundamentals/<SYM>.json (derived from data/statements/<SYM>.json);
+  * a filing older than MAX_FILING_AGE_DAYS stops feeding ratios (company stopped reporting).
+
+Stocks with no derived fundamentals keep whatever ratios are already stored (they are listed
+in the log and in data/monitor/point_in_time_status.json); days before a stock's first usable
+filing get no ratio rather than a fabricated one.
+
+Run this after `scripts/fetch_fundamentals.py --full` or after any field-matching / date fix
+(it is fully offline: `--rebuild-only` there regenerates the derived files first).
+
+Usage
+  python scripts/recompute_point_in_time_history.py
+Outputs (overwrite):
+  data/ticker_history.parquet (pe, pb, eps_ttm, bvps), data/sector_history.parquet,
+  data/monitor/point_in_time_status.json
 """
-Recompute 5-year historical P/E and P/B using Estimated Point-in-Time Fundamentals.
-Vnstock 4.0 compatible.
-"""
-import json, logging, sys, time
-from datetime import datetime
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from datetime import date
 from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.config import (
-    TICKER_HIST_FILE, SECTOR_HIST_FILE, FUND_FILE,
-    PE_MIN, PE_MAX, PB_MIN, PB_MAX,
-    VINGROUP_TICKERS, VINGROUP_GROUP
-)
-from scripts.recompute_history_clean import aggregate_snapshot
+from scripts import config as C
+from scripts import metrics
+from scripts.store import read_json, utc_now_iso, write_if_changed, write_parquet_if_changed
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("point_in_time")
 
-CACHE_FILE = PROJECT_ROOT / "history" / "point_in_time_cache.json"
 
-def get_cutoff_date_for_period(period_str: str) -> str:
-    period_str = str(period_str).strip().upper()
-    if "-Q" in period_str:
-        parts = period_str.split("-Q"); year = int(parts[0]); q = int(parts[1])
-        if q == 1: return f"{year}-05-01"
-        elif q == 2: return f"{year}-08-01"
-        elif q == 3: return f"{year}-11-01"
-        elif q == 4: return f"{year + 1}-02-15"
-    else:
-        try: return f"{int(period_str) + 1}-04-01"
-        except ValueError: pass
-    return "1970-01-01"
+def qkey(period_end: str) -> int:
+    return int(period_end[:4]) * 4 + (int(period_end[5:7]) - 1) // 3
 
-def fetch_timeline_for_ticker(ticker: str, shares: float, stock) -> dict:
-    eps_points = []; bvps_points = []
-    if not (pd.notna(shares) and shares > 0): return {"eps": [], "bvps": []}
 
-    fin = stock.finance
-    # 1. Annual
-    try:
-        is_yr = fin.income_statement(period="year", lang="en")
-        if is_yr is not None and not is_yr.empty:
-            meta_cols = {"item", "item_en", "item_id", "period"}
-            val_cols = [c for c in is_yr.columns if c not in meta_cols]
-            pat = is_yr[is_yr["item_id"].astype(str).str.lower() == "isa22"]
-            if not pat.empty:
-                for col in val_cols:
-                    v = pd.to_numeric(pat[col].iloc[0], errors="coerce")
-                    if pd.notna(v) and v != 0:
-                        cutoff = get_cutoff_date_for_period(col)
-                        if cutoff != "1970-01-01": eps_points.append((cutoff, float(v / shares)))
-    except Exception as exc: log.debug(f"  {ticker} annual income failed: {exc}")
+def filing_points(quarters: list[dict]) -> tuple[list, list, float | None]:
+    """Quarter records -> (eps points, bvps points, latest known share count).
 
-    try:
-        bs_yr = fin.balance_sheet(period="year", lang="en")
-        if bs_yr is not None and not bs_yr.empty:
-            meta_cols = {"item", "item_en", "item_id", "period"}
-            val_cols = [c for c in bs_yr.columns if c not in meta_cols]
-            eq = bs_yr[bs_yr["item_id"].astype(str).str.lower() == "bsa78"]
-            if not eq.empty:
-                for col in val_cols:
-                    v = pd.to_numeric(eq[col].iloc[0], errors="coerce")
-                    if pd.notna(v) and v != 0:
-                        cutoff = get_cutoff_date_for_period(col)
-                        if cutoff != "1970-01-01": bvps_points.append((cutoff, float(v / shares)))
-    except Exception as exc: log.debug(f"  {ticker} annual balance sheet failed: {exc}")
+    Points are (published, value) lists, one per filing, built from filings whose TTM / equity
+    is known. Share count: the filing's own, else the most recent known one (share counts move
+    slowly; the alternative is losing the ratio entirely).
+    """
+    rows = [q for q in quarters if str(q.get("period_end") or "") >= "1990-01-01" and q.get("published")]
+    rows.sort(key=lambda q: q["period_end"])
+    eps_pts: list[tuple] = []
+    bv_pts: list[tuple] = []
+    n = len(rows)
+    keys = [qkey(q["period_end"]) for q in rows]
+    ni = [q.get("net_income_parent") for q in rows]
+    shares: list = [None] * n
+    last_shares = None
+    for i, q in enumerate(rows):
+        s = q.get("shares")
+        if s is not None and s > 0:
+            last_shares = float(s)
+        shares[i] = last_shares
+    for i, q in enumerate(rows):
+        pub = pd.Timestamp(q["published"])
+        ttm = None
+        if i >= 3 and keys[i] - keys[i - 3] == 3 and all(v is not None for v in ni[i - 3:i + 1]):
+            ttm = float(sum(ni[i - 3:i + 1]))
+        if ttm is not None and shares[i] and shares[i] > 0:
+            eps_pts.append((pub, ttm / shares[i]))
+        eq = q.get("equity_parent")
+        if eq is not None and shares[i] and shares[i] > 0:
+            bv_pts.append((pub, float(eq) / shares[i]))
+    # one point per publication date (the latest filing of that day wins)
+    dedup = lambda pts: [(p, v) for p, v in dict((pd.Timestamp(p), v) for p, v in pts).items()]  # noqa: E731
+    return dedup(eps_pts), dedup(bv_pts), last_shares
 
-    # 2. Quarterly
-    try:
-        is_q = fin.income_statement(period="quarter", lang="en")
-        if is_q is not None and not is_q.empty:
-            meta_cols = {"item", "item_en", "item_id", "period"}
-            val_cols = [c for c in is_q.columns if c not in meta_cols]
-            val_cols_sorted = sorted(val_cols)
-            pat = is_q[is_q["item_id"].astype(str).str.lower() == "isa22"]
-            if not pat.empty and len(val_cols_sorted) >= 4:
-                for i in range(3, len(val_cols_sorted)):
-                    win = val_cols_sorted[i-3:i+1]
-                    vals = pd.to_numeric(pat[win].iloc[0], errors="coerce")
-                    if vals.notna().sum() == 4:
-                        ttm_profit = float(vals.sum())
-                        cutoff = get_cutoff_date_for_period(val_cols_sorted[i])
-                        if cutoff != "1970-01-01": eps_points.append((cutoff, float(ttm_profit / shares)))
-    except Exception as exc: log.debug(f"  {ticker} quarterly income failed: {exc}")
 
-    try:
-        bs_q = fin.balance_sheet(period="quarter", lang="en")
-        if bs_q is not None and not bs_q.empty:
-            meta_cols = {"item", "item_en", "item_id", "period"}
-            val_cols = [c for c in bs_q.columns if c not in meta_cols]
-            eq = bs_q[bs_q["item_id"].astype(str).str.lower() == "bsa78"]
-            if not eq.empty:
-                for col in val_cols:
-                    v = pd.to_numeric(eq[col].iloc[0], errors="coerce")
-                    if pd.notna(v) and v != 0:
-                        cutoff = get_cutoff_date_for_period(col)
-                        if cutoff != "1970-01-01": bvps_points.append((cutoff, float(v / shares)))
-    except Exception as exc: log.debug(f"  {ticker} quarterly balance sheet failed: {exc}")
+def recompute_ticker(rows: pd.DataFrame, eps_pts: list, bv_pts: list,
+                     max_age_days: int | None = None) -> pd.DataFrame:
+    """Merge_asof (backward) each point series onto the ticker's daily rows, then P/E, P/B.
 
-    eps_dict = {dt: val for dt, val in sorted(eps_points)}
-    bvps_dict = {dt: val for dt, val in sorted(bvps_points)}
-    return {"eps": sorted([list(item) for item in eps_dict.items()]), "bvps": sorted([list(item) for item in bvps_dict.items()])}
+    A point only feeds a day when its publication date <= that day AND it is not older than
+    max_age_days on that day (a company that stopped reporting stops feeding ratios).
+    """
+    out = rows.sort_values("date").reset_index(drop=True).copy()
+    max_age_days = C.MAX_FILING_AGE_DAYS if max_age_days is None else max_age_days
+    for pts, col in ((eps_pts, "eps_ttm"), (bv_pts, "bvps")):
+        out[col] = np.nan
+        if pts:
+            right = pd.DataFrame(pts, columns=["filed", "v"]).sort_values("filed").drop_duplicates("filed", keep="last")
+            # merge_asof demands identical key dtypes: parquet gives datetime64[us], JSON strings give [s]
+            out["date"] = pd.to_datetime(out["date"]).astype("datetime64[us]")
+            right["filed"] = pd.to_datetime(right["filed"]).astype("datetime64[us]")
+            m = pd.merge_asof(out, right, left_on="date", right_on="filed", direction="backward")
+            age = (pd.to_datetime(m["date"]) - pd.to_datetime(m["filed"])).dt.days
+            ok = (age <= max_age_days).fillna(False)
+            out[col] = np.where(ok, m["v"].values, np.nan)
+    close = pd.to_numeric(out["close"], errors="coerce")
+    eps = pd.to_numeric(out["eps_ttm"], errors="coerce")
+    bv = pd.to_numeric(out["bvps"], errors="coerce")
+    out["pe"] = np.where(eps > 0, close / eps, np.nan)
+    out["pb"] = np.where(bv > 0, close / bv, np.nan)
+    return out
 
-def main():
-    log.info("Starting Estimated Point-in-Time Historical Fundamentals backfill...")
-    if not Path(TICKER_HIST_FILE).exists() or not Path(FUND_FILE).exists():
-        log.error("TICKER_HIST_FILE or FUND_FILE not found."); sys.exit(1)
 
-    tick = pd.read_parquet(TICKER_HIST_FILE); fund = pd.read_parquet(FUND_FILE)
-    if "ticker" not in fund.columns: fund = fund.reset_index()
-    fund_map = fund.set_index("ticker").to_dict("index")
-    unique_tickers = sorted(tick["ticker"].unique())
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S",
+                        stream=sys.stdout)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    t0 = time.time()
 
-    cache = {}
-    if CACHE_FILE.exists():
-        try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f: cache = json.load(f)
-        except Exception: pass
+    hist_path = C.TICKER_HIST_FILE
+    if not Path(hist_path).exists():
+        log.error("%s not found — run scripts/daily_compute.py or scripts/backfill_5y_history.py first", hist_path)
+        return 1
+    hist = pd.read_parquet(hist_path)
+    hist["date"] = pd.to_datetime(hist["date"])
+    for col in C.SNAPSHOT_COLS:
+        if col not in hist.columns:
+            hist[col] = np.nan
+    log.info("Loaded %d rows | %d tickers | %s -> %s", len(hist), hist["ticker"].nunique(),
+             hist["date"].min().date(), hist["date"].max().date())
 
-    from vnstock import Vnstock
-    tickers_needed = [t for t in unique_tickers if t not in cache]
-    
-    for idx, ticker in enumerate(tickers_needed, 1):
-        shares = fund_map.get(ticker, {}).get("shares", np.nan)
-        try:
-            stock = Vnstock().stock(symbol=ticker, source="VCI")
-            cache[ticker] = fetch_timeline_for_ticker(ticker, shares, stock)
-        except Exception:
-            cache[ticker] = {"eps": [], "bvps": []}
-        if idx % 15 == 0 or idx == len(tickers_needed):
-            with open(CACHE_FILE, "w", encoding="utf-8") as f: json.dump(cache, f, ensure_ascii=False)
-        time.sleep(0.12)
+    today = date.today()
+    frames, no_data, stale = [], [], []
+    for ticker, grp in hist.groupby("ticker"):
+        j = read_json(C.FUND_DERIVED_DIR / f"{ticker}.json") or {}
+        quarters = j.get("quarters", [])
+        if not quarters:
+            no_data.append(ticker)
+            frames.append(grp)                       # keep whatever ratios are stored
+            continue
+        eps_pts, bv_pts, latest_shares = filing_points(quarters)
+        r = recompute_ticker(grp[["date", "close"]], eps_pts, bv_pts)
+        r["ticker"] = ticker
+        pubs = [pd.Timestamp(q["published"]) for q in quarters if q.get("published")]
+        if pubs and (pd.Timestamp(today) - max(pubs)).days > C.MAX_FILING_AGE_DAYS:
+            stale.append(ticker)                     # reported only; the per-row gate already blanks ratios
+        if "shares" in grp.columns:
+            sh = pd.to_numeric(grp["shares"], errors="coerce")
+            r["shares"] = sh.values if sh.notna().any() else np.nan
+            if latest_shares:
+                r["shares"] = r["shares"].fillna(latest_shares)
+        else:
+            r["shares"] = latest_shares if latest_shares else np.nan
+        for col in ("sector", "industry", "group"):
+            r[col] = grp[col].values if col in grp.columns else C.UNCLASSIFIED
+            r[col] = r[col].fillna(C.UNCLASSIFIED).astype(str)
+        frames.append(r)
 
-    tick["date"] = pd.to_datetime(tick["date"])
-    tick = tick.sort_values(["ticker", "date"]).reset_index(drop=True)
-    if "shares" not in tick.columns: tick["shares"] = np.nan
-    for col in ["eps_ttm", "bvps", "pe", "pb"]: tick[col] = np.nan
+    full = pd.concat(frames, ignore_index=True)
+    mask_vin = full["ticker"].isin(C.VINGROUP_TICKERS)
+    full.loc[mask_vin, "group"] = C.VINGROUP_GROUP
+    full = metrics.apply_guardrails(full)
+    full = full[C.SNAPSHOT_COLS].sort_values(["date", "ticker"]).reset_index(drop=True)
 
-    dfs = []
-    for ticker, grp in tick.groupby("ticker", sort=False):
-        grp = grp.sort_values("date").copy()
-        t_info = fund_map.get(ticker, {})
-        if pd.isna(grp["shares"].iloc[0]) and pd.notna(t_info.get("shares")): grp["shares"] = t_info["shares"]
-        
-        t_cache = cache.get(ticker, {"eps": [], "bvps": []})
-        eps_list = t_cache.get("eps", []); bvps_list = t_cache.get("bvps", [])
-        
-        if eps_list:
-            eps_df = pd.DataFrame(eps_list, columns=["date_eff", "eps_val"]); eps_df["date_eff"] = pd.to_datetime(eps_df["date_eff"])
-            grp = pd.merge_asof(grp, eps_df.sort_values("date_eff"), left_on="date", right_on="date_eff", direction="backward")
-            grp["eps_ttm"] = grp["eps_val"].bfill().fillna(t_info.get("eps_ttm", np.nan))
-            grp = grp.drop(columns=["date_eff", "eps_val"], errors="ignore")
-        else: grp["eps_ttm"] = t_info.get("eps_ttm", np.nan)
+    valid_pe, valid_pb = int(full["pe"].notna().sum()), int(full["pb"].notna().sum())
+    log.info("Point-in-time ratios | valid P/E %d/%d (%.1f%%) | valid P/B %d/%d (%.1f%%) | %.0fs",
+             valid_pe, len(full), 100 * valid_pe / max(len(full), 1), valid_pb, len(full), 100 * valid_pb / max(len(full), 1),
+             time.time() - t0)
+    if no_data:
+        log.warning("%d tickers have no stored statements — kept their previous ratios: %s",
+                    len(no_data), ", ".join(sorted(no_data)[:30]))
+    if stale:
+        log.warning("%d tickers have a latest filing older than %d days — ratios blanked: %s",
+                    len(stale), C.MAX_FILING_AGE_DAYS, ", ".join(sorted(stale)[:30]))
 
-        if bvps_list:
-            bvps_df = pd.DataFrame(bvps_list, columns=["date_eff", "bvps_val"]); bvps_df["date_eff"] = pd.to_datetime(bvps_df["date_eff"])
-            grp = pd.merge_asof(grp, bvps_df.sort_values("date_eff"), left_on="date", right_on="date_eff", direction="backward")
-            grp["bvps"] = grp["bvps_val"].bfill().fillna(t_info.get("bvps", np.nan))
-            grp = grp.drop(columns=["date_eff", "bvps_val"], errors="ignore")
-        else: grp["bvps"] = t_info.get("bvps", np.nan)
-        dfs.append(grp)
+    write_parquet_if_changed(C.TICKER_HIST_FILE, full)
+    sector_agg = metrics.aggregate_snapshot(full)
+    sector_agg["date"] = pd.to_datetime(sector_agg["date"])
+    write_parquet_if_changed(C.SECTOR_HIST_FILE, sector_agg[metrics.SECTOR_AGG_COLS])
+    log.info("Saved %s and %s (%d rows across %d days)", C.TICKER_HIST_FILE, C.SECTOR_HIST_FILE,
+             len(sector_agg), sector_agg["date"].nunique())
 
-    df_clean = pd.concat(dfs, ignore_index=True)
-    df_clean["eps_ttm"] = pd.to_numeric(df_clean["eps_ttm"], errors="coerce")
-    df_clean["bvps"]    = pd.to_numeric(df_clean["bvps"], errors="coerce")
-    df_clean["close"]   = pd.to_numeric(df_clean["close"], errors="coerce")
+    write_if_changed(C.MONITOR_DIR / "point_in_time_status.json", {
+        "updated_at": utc_now_iso(), "rows": len(full), "valid_pe": valid_pe, "valid_pb": valid_pb,
+        "no_statements": sorted(no_data), "stale_filings": sorted(stale),
+        "max_filing_age_days": C.MAX_FILING_AGE_DAYS, "elapsed_s": round(time.time() - t0, 1)})
+    return 0
 
-    df_clean["pe"] = np.where(df_clean["eps_ttm"] > 0, df_clean["close"] / df_clean["eps_ttm"], np.nan)
-    df_clean["pb"] = np.where(df_clean["bvps"] > 0, df_clean["close"] / df_clean["bvps"], np.nan)
-
-    is_vin = df_clean["group"] == VINGROUP_GROUP
-    df_clean.loc[~is_vin & ((df_clean["pe"] < PE_MIN) | (df_clean["pe"] > PE_MAX)), "pe"] = np.nan
-    df_clean.loc[~is_vin & ((df_clean["pb"] < PB_MIN) | (df_clean["pb"] > PB_MAX)), "pb"] = np.nan
-    df_clean.loc[is_vin & (df_clean["pe"] < PE_MIN), "pe"] = np.nan
-
-    df_clean.to_parquet(TICKER_HIST_FILE, index=False)
-    sector_df = aggregate_snapshot(df_clean)
-    sector_df.to_parquet(SECTOR_HIST_FILE, index=False)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

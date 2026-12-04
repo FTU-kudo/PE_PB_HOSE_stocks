@@ -1,294 +1,327 @@
+# scripts/daily_compute.py
+"""Daily P/E & P/B snapshot for every HOSE stock (scheduled weekdays ~16:05 ICT = 09:05 UTC).
+
+    P/E = close / eps_ttm        P/B = close / bvps
+
+eps_ttm / bvps / shares / sector come from data/fundamentals.parquet (built weekly by
+scripts/fetch_fundamentals.py from the quarterly statement API). Close prices come from the
+ysradar charting history endpoint — the same source the weekly fundamentals use — so no
+third-party library is involved anywhere in the pipeline.
+
+Design rules (identical to the proven collector in the sibling market-breadth project):
+  * The latest trading session is DATA-DRIVEN: it is the last VNINDEX bar. Weekends and
+    Vietnamese holidays simply produce no new bar, so nothing is requested and nothing is
+    committed. A run on a day with no new session exits 0 without touching the data.
+  * Bars dated "today" are dropped before the session is final (15:15 ICT) so a partial
+    session is never stored.
+  * History prices are THOUSAND VND and are converted to full VND (x config.PRICE_UNIT_VND).
+  * Each run re-fetches config.OVERLAP_DAYS of history per stock. If overlapping closes
+    disagree with what is stored (dividend / bonus-share adjustment of the vendor's history),
+    that stock is fully re-downloaded from its first stored date and its whole series is
+    recomputed — the stored series stays internally consistent.
+  * Stocks with no bar on the session date (suspended) get no row for that day; they are
+    counted in data/monitor/daily_status.json instead of being shown with a fake close.
+
+Outputs
+  data/ticker_history.parquet   date, ticker, close, pe, pb, sector, industry, group, shares, eps_ttm, bvps
+  data/sector_history.parquet   per date: whole-market "VN-Index" row + one row per group
+  data/daily/pe_pb_<session>.csv  the snapshot (semicolon separated, same columns)
+  data/monitor/daily_status.json
+
+Usage
+  python scripts/daily_compute.py [--force] [--workers N] [--limit N]
+Exit codes: 0 ok (incl. "no new session") | 1 partial failures | 2 fatal
 """
-Daily P/E & P/B pipeline (runs weekdays ~16:05 ICT = 09:05 UTC).
-PE = close / eps_ttm    PB = close / bvps
-"""
-import os, sys, time, logging, warnings
-from datetime import date
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-try:
-    from dotenv import load_dotenv; load_dotenv()
-except ImportError:
-    pass
-
-warnings.filterwarnings("ignore")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.config import (
-    VINGROUP_TICKERS, VINGROUP_GROUP,
-    PE_MIN, PE_MAX, PB_MIN, PB_MAX,
-    PRICE_BOARD_BATCH, FUND_STALE_DAYS,
-    DATA_DIR, DAILY_DIR, FUND_FILE,
-    TICKER_HIST_FILE, SECTOR_HIST_FILE,
-)
+from scripts import config as C
+from scripts import metrics
+from scripts.store import read_json, utc_now_iso, write_if_changed, write_parquet_if_changed
+from scripts.yuanta_api import YuantaAPIError, YuantaClient, history_end_epoch, now_vn, session_is_final
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s | %(levelname)s | %(message)s",
-                    datefmt="%H:%M:%S")
-log = logging.getLogger(__name__)
-
-for d in [DATA_DIR, DAILY_DIR, "docs"]:
-    Path(d).mkdir(parents=True, exist_ok=True)
+log = logging.getLogger("daily")
 
 
-def register_vnstock() -> None:
-    api_key = os.getenv("VNSTOCK_API_KEY", "").strip()
-    if not api_key:
-        log.warning("VNSTOCK_API_KEY not set — Guest mode.")
-        return
-    for module, func in [
-        ("vnstock", "register_user"),
-        ("vnstock.common.user", "register_user"),
-        ("vnstock", "init_user"),
-    ]:
-        try:
-            mod = __import__(module, fromlist=[func])
-            getattr(mod, func)(api_key=api_key)
-            log.info(f"vnstock registered via {module}.{func}")
-            return
-        except (ImportError, AttributeError):
-            continue
-        except Exception as exc:
-            log.warning(f"{module}.{func}: {exc}"); break
-    log.warning("Could not register. Guest mode.")
+@dataclass
+class SyncResult:
+    ticker: str
+    status: str                       # updated | adjusted | unchanged | up_to_date | no_session_bar | empty | failed
+    rows: pd.DataFrame | None = None  # index=date, column=close (full VND) — rows to write / replace
+    error: str | None = None
 
 
-def load_fundamentals() -> pd.DataFrame:
-    fund_path = Path(FUND_FILE)
-    if not fund_path.exists():
-        log.error(f"{FUND_FILE} not found. Run fetch_fundamentals.py first.")
-        sys.exit(1)
-    age = (date.today() - date.fromtimestamp(fund_path.stat().st_mtime)).days
-    if age > FUND_STALE_DAYS:
-        log.warning(f"Fundamentals cache is {age} days old.")
-    df = pd.read_parquet(fund_path)
+# ---------------------------------------------------------------- helpers
+def load_fundamentals() -> pd.DataFrame | None:
+    path = C.FUND_FILE
+    if not Path(path).exists():
+        log.error("%s not found — run: python scripts/fetch_fundamentals.py", path)
+        return None
+    df = pd.read_parquet(path)
     if "ticker" not in df.columns:
         df = df.reset_index()
-    df["ticker"] = df["ticker"].str.upper()
-    df = df[df["ticker"].astype(str).str.len() == 3]
-    df = df.drop_duplicates(subset=["ticker"], keep="first")
-
-    # Validate required columns exist
+    df["ticker"] = df["ticker"].astype(str).str.upper()
+    df = df[df["ticker"].str.len() == 3].drop_duplicates(subset=["ticker"], keep="first").set_index("ticker")
     for col in ("eps_ttm", "bvps"):
         if col not in df.columns:
-            log.error(f"Column '{col}' missing from fundamentals.parquet. "
-                      f"Available: {list(df.columns)}")
-            sys.exit(1)
+            log.error("Column '%s' missing from %s. Available: %s", col, path, list(df.columns))
+            return None
+    age = (now_vn().date() - datetime.fromtimestamp(path.stat().st_mtime, C.TZ).date()).days
+    if age > C.FUND_STALE_DAYS:
+        log.warning("Fundamentals cache is %d days old — run scripts/fetch_fundamentals.py", age)
+    log.info("Fundamentals: %d tickers | valid EPS %d | valid BVPS %d | valid shares %d | cache age %d d",
+             len(df), df["eps_ttm"].notna().sum(), df["bvps"].notna().sum(),
+             df["shares"].notna().sum() if "shares" in df.columns else -1, age)
+    return df
 
-    log.info(f"Fundamentals loaded: {len(df)} tickers (cache age: {age} days) | "
-             f"TTM EPS valid: {df['eps_ttm'].notna().sum()} | "
-             f"BVPS valid: {df['bvps'].notna().sum()}")
-    return df.set_index("ticker")
+
+def latest_session(client: YuantaClient, now) -> date:
+    """The last VNINDEX bar = the latest finished trading session (data-driven calendar)."""
+    bars = client.history(C.BENCHMARK, now.date() - timedelta(days=45))
+    if not session_is_final(now):
+        bars = [b for b in bars if b["date"] < now.date()]
+    if not bars:
+        raise YuantaAPIError(f"no {C.BENCHMARK} bars in the last 45 days — cannot determine the session date")
+    return bars[-1]["date"]
 
 
-def fetch_daily_market_data(tickers: list[str]) -> pd.DataFrame:
-    from vnstock import Trading
-    all_rows  = []
-    n_batches = (len(tickers) + PRICE_BOARD_BATCH - 1) // PRICE_BOARD_BATCH
-    for i in range(0, len(tickers), PRICE_BOARD_BATCH):
-        batch    = tickers[i: i + PRICE_BOARD_BATCH]
-        batch_no = i // PRICE_BOARD_BATCH + 1
-        try:
-            df = Trading(source="KBS").price_board(symbols_list=batch)
-            all_rows.append(df)
-            log.info(f"  price_board batch {batch_no}/{n_batches}: {len(df)} rows")
-        except Exception as exc:
-            log.warning(f"  price_board batch {batch_no}/{n_batches} failed: {exc}")
-        if batch_no < n_batches:
-            time.sleep(1.0)
+def bars_to_close_frame(bars: list[dict]) -> pd.DataFrame:
+    """[{date,c,...}] -> DataFrame indexed by date with close in FULL VND (history is thousand VND)."""
+    if not bars:
+        return pd.DataFrame(columns=["close"], index=pd.DatetimeIndex([], name="date"))
+    df = pd.DataFrame(bars)
+    df["date"] = pd.to_datetime(df["date"])
+    df["close"] = pd.to_numeric(df["c"], errors="coerce") * C.PRICE_UNIT_VND
+    df = df.dropna(subset=["close"]).set_index("date")[["close"]].sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    return df
 
-    if not all_rows:
-        log.error("All price_board batches failed.")
-        sys.exit(1)
 
-    board = pd.concat(all_rows, ignore_index=True)
-    ticker_col = next(
-        (c for c in board.columns if c.lower() in ("symbol", "ticker", "code")),
-        board.columns[0])
-    board = board.rename(columns={ticker_col: "ticker"})
-    board["ticker"] = board["ticker"].str.upper()
-    board = board[board["ticker"].astype(str).str.len() == 3]
-
-    cols_l = {c.lower(): c for c in board.columns}
-    for candidate in ("close_price", "match_price", "close", "matchedprice",
-                      "average_price", "reference_price"):
-        if candidate in cols_l:
-            price_col = cols_l[candidate]
-            break
-    else:
-        price_col = next(
-            c for c in board.columns
-            if c != "ticker" and pd.api.types.is_numeric_dtype(board[c]))
-
-    board["close"] = pd.to_numeric(board[price_col], errors="coerce")
-    board = board.dropna(subset=["close"]).drop_duplicates(subset=["ticker"])
-
+def sync_symbol(client: YuantaClient, ticker: str, stored: pd.DataFrame | None, now, session: date,
+                final: bool, full_start: date) -> SyncResult:
+    """Incremental history sync for one stock (port of the sibling collector's sync rules)."""
     try:
-        vci = Trading(source="VCI").price_board(symbols_list=tickers)
-        if ('listing', 'listed_share') in vci.columns:
-            shares = vci[[('listing', 'symbol'), ('listing', 'listed_share')]].copy()
-            shares.columns = ["ticker", "shares"]
-            shares["ticker"] = shares["ticker"].str.upper()
-            shares["shares"] = pd.to_numeric(shares["shares"], errors="coerce")
-            board = board.merge(shares, on="ticker", how="left")
-            log.info(f"Fetched shares from VCI | valid: {board['shares'].notna().sum()}/{len(board)}")
-        else:
-            board["shares"] = np.nan
-    except Exception as exc:
-        log.warning(f"Failed to fetch shares from VCI: {exc}")
-        board["shares"] = np.nan
+        have = stored is not None and not stored.empty
+        start = full_start
+        if have:
+            start = max(full_start, (stored.index[-1].date() - timedelta(days=C.OVERLAP_DAYS)))
 
-    log.info(f"Close price col: '{price_col}' | valid: {board['close'].notna().sum()}/{len(board)}")
-    return board[["ticker", "close", "shares"]]
+        def fetch(from_date: date) -> pd.DataFrame:
+            bars = client.history(ticker, from_date, history_end_epoch(now))
+            if not final:
+                bars = [b for b in bars if b["date"] < now.date()]
+            bars = [b for b in bars if b["date"] <= session]
+            return bars_to_close_frame(bars)
 
+        new = fetch(start)
+        if new.empty:
+            return SyncResult(ticker, "unchanged" if have else "empty")
 
-def compute_pe_pb(market_data: pd.DataFrame, fundamentals: pd.DataFrame) -> pd.DataFrame:
-    df = market_data.copy()
-
-    fund_cols = ["eps_ttm", "bvps", "sector", "industry", "group"]
-    
-    if "shares" in fundamentals.columns:
-        df = df.merge(fundamentals[["shares"]].rename(columns={"shares": "fund_shares"}), on="ticker", how="left")
-        df["shares"] = df["shares"].fillna(df["fund_shares"])
-        df = df.drop(columns=["fund_shares"])
-
-    fund = fundamentals[[c for c in fund_cols if c in fundamentals.columns]].copy()
-    df   = df.merge(fund, on="ticker", how="left")
-
-    for col in ("sector", "industry", "group"):
-        if col not in df.columns: df[col] = "Unknown"
-        df[col] = df[col].fillna("Unknown")
-
-    mask_vin = df["ticker"].isin(VINGROUP_TICKERS)
-    df.loc[mask_vin, "group"] = VINGROUP_GROUP
-
-    df["eps_ttm"] = pd.to_numeric(df["eps_ttm"], errors="coerce")
-    df["bvps"]    = pd.to_numeric(df["bvps"],    errors="coerce")
-
-    # Normalise price if returned in thousands
-    df["close"] = np.where(
-        (df["close"] > 0) & (df["close"] < 1000),
-        df["close"] * 1000, df["close"])
-
-    df["pe"] = np.where(df["eps_ttm"] > 0, df["close"] / df["eps_ttm"], np.nan)
-    df["pb"] = np.where(df["bvps"]    > 0, df["close"] / df["bvps"],    np.nan)
-
-    is_vin = df["group"] == VINGROUP_GROUP
-    df.loc[~is_vin & ((df["pe"] < PE_MIN) | (df["pe"] > PE_MAX)), "pe"] = np.nan
-    df.loc[~is_vin & ((df["pb"] < PB_MIN) | (df["pb"] > PB_MAX)), "pb"] = np.nan
-    df.loc[ is_vin &  (df["pe"] < PE_MIN), "pe"] = np.nan
-    df.loc[ is_vin &  (df["pb"] < PB_MIN), "pb"] = np.nan
-
-    df["date"] = date.today()
-    df = df.drop_duplicates(subset=["ticker"], keep="first")
-    log.info(f"PE/PB computed | PE valid: {df['pe'].notna().sum()}/{len(df)} | "
-             f"PB valid: {df['pb'].notna().sum()}/{len(df)}")
-
-    ret_cols = ["date", "ticker", "close", "pe", "pb", "sector", "industry", "group"]
-    for col in ("shares", "eps_ttm", "bvps"):
-        if col in df.columns:
-            ret_cols.append(col)
-    return df[ret_cols]
+        adjusted = False
+        if have:
+            common = stored.index.intersection(new.index)
+            if len(common):
+                rel = (stored.loc[common, "close"] / new.loc[common, "close"] - 1).abs()
+                adjusted = bool((rel > C.ADJUSTMENT_TOL).any())
+        if adjusted:
+            log.warning("%s: overlap mismatch -> full re-download from %s (price adjustment)", ticker, full_start)
+            full = fetch(full_start)
+            if full.empty:
+                return SyncResult(ticker, "failed", error="re-fetch returned no bars")
+            return SyncResult(ticker, "adjusted", full)
+        if have:
+            fresh_dates = new.index.difference(stored.index)
+            if not len(fresh_dates):
+                st = "up_to_date" if stored.index[-1].date() >= session else "no_session_bar"
+                return SyncResult(ticker, st)
+            return SyncResult(ticker, "updated", new.loc[fresh_dates])
+        return SyncResult(ticker, "updated", new)
+    except (YuantaAPIError, OSError, KeyError, ValueError) as e:
+        return SyncResult(ticker, "failed", error=str(e)[:300])
 
 
-def aggregate_sectors(snapshot: pd.DataFrame) -> pd.DataFrame:
-    if "shares" not in snapshot.columns:
-        snapshot = snapshot.copy()
-        snapshot["shares"] = np.nan
-    snapshot["shares"] = pd.to_numeric(snapshot["shares"], errors="coerce").fillna(0)
-
-    def _row(label, grp):
-        pe = grp["pe"].dropna()
-        pb = grp["pb"].dropna()
-        
-        sum_pe_mc, sum_pe_ern, w_pe = np.nan, np.nan, np.nan
-        if "eps_ttm" in grp.columns:
-            v_pe = grp[grp["pe"].notna() & (grp["shares"] > 0) & (grp["eps_ttm"] > 0)]
-            sum_pe_mc = (v_pe["close"] * v_pe["shares"]).sum()
-            sum_pe_ern = (v_pe["eps_ttm"] * v_pe["shares"]).sum()
-            if len(v_pe) > 0 and sum_pe_ern > 0:
-                w_pe = sum_pe_mc / sum_pe_ern
-
-        sum_pb_mc, sum_pb_bv, w_pb = np.nan, np.nan, np.nan
-        if "bvps" in grp.columns:
-            v_pb = grp[grp["pb"].notna() & (grp["shares"] > 0) & (grp["bvps"] > 0)]
-            sum_pb_mc = (v_pb["close"] * v_pb["shares"]).sum()
-            sum_pb_bv = (v_pb["bvps"] * v_pb["shares"]).sum()
-            if len(v_pb) > 0 and sum_pb_bv > 0:
-                w_pb = sum_pb_mc / sum_pb_bv
-
-        return {
-            "date": grp["date"].iloc[0], "group": label,
-            "count": len(grp), "valid_pe": len(pe), "valid_pb": len(pb),
-            "median_pe": pe.median() if len(pe) else np.nan,
-            "median_pb": pb.median() if len(pb) else np.nan,
-            "mean_pe":   pe.mean()   if len(pe) else np.nan,
-            "mean_pb":   pb.mean()   if len(pb) else np.nan,
-            "weighted_pe": w_pe,
-            "weighted_pb": w_pb,
-            "sum_pe_mc": sum_pe_mc, "sum_pe_ern": sum_pe_ern,
-            "sum_pb_mc": sum_pb_mc, "sum_pb_bv": sum_pb_bv,
-            "p25_pe": pe.quantile(.25) if len(pe) else np.nan,
-            "p75_pe": pe.quantile(.75) if len(pe) else np.nan,
-            "p25_pb": pb.quantile(.25) if len(pb) else np.nan,
-            "p75_pb": pb.quantile(.75) if len(pb) else np.nan,
-        }
-
-    rows = [_row("VN-Index", snapshot)]
-    for grp_name, grp in snapshot.groupby("group"):
-        rows.append(_row(grp_name, grp))
-    return pd.DataFrame(rows).sort_values("median_pe").reset_index(drop=True)
-
-
-def _append_parquet(new_df: pd.DataFrame, path: str, date_col: str = "date") -> None:
-    p = Path(path)
-    today = new_df[date_col].iloc[0]
-    if p.exists():
-        old = pd.read_parquet(p)
-        old[date_col] = pd.to_datetime(old[date_col]).dt.date
-        old = old[old[date_col] != today]
-        combined = pd.concat([old, new_df], ignore_index=True)
+def load_history() -> pd.DataFrame:
+    path = C.TICKER_HIST_FILE
+    if Path(path).exists():
+        df = pd.read_parquet(path)
     else:
-        combined = new_df.copy()
-    key = ([date_col, "ticker"] if "ticker" in combined.columns else
-           [date_col, "group"]  if "group"  in combined.columns else [date_col])
-    combined = combined.drop_duplicates(subset=key, keep="last")
-    combined[date_col] = pd.to_datetime(combined[date_col])
-    combined.to_parquet(path, index=False)
-    log.info(f"Updated {path} ({len(combined)} rows, {combined[date_col].nunique()} days)")
+        df = pd.DataFrame(columns=C.SNAPSHOT_COLS)
+    for col in C.SNAPSHOT_COLS:
+        if col not in df.columns:
+            df[col] = np.nan
+    df["date"] = pd.to_datetime(df["date"])
+    return df[C.SNAPSHOT_COLS]
 
 
-def update_history(snapshot: pd.DataFrame, sector_agg: pd.DataFrame) -> None:
-    _append_parquet(snapshot,   TICKER_HIST_FILE)
-    _append_parquet(sector_agg, SECTOR_HIST_FILE)
-    csv_path = Path(DAILY_DIR) / f"pe_pb_{date.today()}.csv"
-    snapshot.to_csv(csv_path, index=False, sep=";")
-    log.info(f"Daily CSV saved → {csv_path}")
-
-
-def main():
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--force", action="store_true", help="recompute the snapshot even when no new session is detected")
+    ap.add_argument("--workers", type=int, default=C.MAX_WORKERS)
+    ap.add_argument("--limit", type=int, default=0, help="first N tickers only (trial runs)")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", datefmt="%H:%M:%S",
+                        stream=sys.stdout)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    today = date.today()
-    log.info(f"=== Daily PE/PB pipeline | {today} ===")
-    register_vnstock()
-    fundamentals = load_fundamentals()
-    tickers      = fundamentals.index.tolist()
-    log.info(f"Universe: {len(tickers)} tickers")
-    market_data  = fetch_daily_market_data(tickers)
-    snapshot     = compute_pe_pb(market_data, fundamentals)
-    sector_agg   = aggregate_sectors(snapshot)
-    log.info("\nSector summary (top 10):\n" +
-             sector_agg.nlargest(10, "count")[
-                 ["group", "count", "valid_pe", "median_pe", "median_pb"]
-             ].to_string(index=False))
-    update_history(snapshot, sector_agg)
-    log.info(f"=== Daily pipeline complete | {today} ===")
+    t0 = time.time()
+
+    for d in (C.DATA, C.DAILY_DIR, C.MONITOR_DIR):
+        Path(d).mkdir(parents=True, exist_ok=True)
+
+    now = now_vn()
+    client = YuantaClient()
+
+    # 1) session date -------------------------------------------------------------
+    try:
+        session = latest_session(client, now)
+    except YuantaAPIError as e:
+        log.error("FATAL: %s", e)
+        return 2
+    final = session_is_final(now)
+    log.info("=== Daily P/E & P/B pipeline | session %s (final: %s) ===", session, final)
+
+    hist = load_history()
+    last_stored = hist["date"].max().date() if len(hist) else None
+    if last_stored is not None and session <= last_stored and not args.force:
+        log.info("No new trading session (stored through %s). Nothing to do — use --force to recompute anyway.",
+                 last_stored)
+        return 0
+
+    # 2) fundamentals + universe ----------------------------------------------------
+    fund = load_fundamentals()
+    if fund is None:
+        return 1
+    try:
+        stocks = client.list_stocks(exchange=C.EXCHANGE)
+        universe = sorted({s["symbol"] for s in stocks if s["type"] in C.EQUITY_SYMBOL_TYPES})
+        if not universe:
+            raise YuantaAPIError("empty exchange list")
+    except YuantaAPIError as e:
+        universe = sorted(hist["ticker"].astype(str).unique().tolist()) if len(hist) else []
+        log.warning("Universe list failed (%s) — falling back to the %d stored tickers", e, len(universe))
+    if not universe:
+        log.error("FATAL: no tickers to sync")
+        return 2
+    if args.limit:
+        universe = universe[:args.limit]
+    log.info("Universe: %d %s equities", len(universe), C.EXCHANGE_LABEL)
+
+    # 3) per-stock history sync -----------------------------------------------------
+    by_ticker = {}
+    if len(hist):
+        for t, g in hist.groupby("ticker"):
+            by_ticker[str(t)] = g.set_index("date")[["close"]]
+    full_start = (now.date() - timedelta(days=int(C.BACKFILL_YEARS) * 365 + 10))
+
+    results: list[SyncResult] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+        futs = [ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start) for t in universe]
+        for i, f in enumerate(as_completed(futs), 1):
+            r = f.result()
+            results.append(r)
+            if i % 100 == 0:
+                log.info("progress %d/%d (%.0fs)", i, len(universe), time.time() - t0)
+    counts = Counter(r.status for r in results)
+    failures = sorted(({"ticker": r.ticker, "error": r.error} for r in results if r.status == "failed"),
+                      key=lambda x: x["ticker"])
+    adjusted = sorted(r.ticker for r in results if r.status == "adjusted")
+    log.info("history sync: %s | adjusted: %d | %.0fs", dict(counts), len(adjusted), time.time() - t0)
+
+    # 4) merge new rows into the history (enriched with the flat fundamentals) -------
+    frames = []
+    for r in results:
+        if r.rows is not None and len(r.rows):
+            f = r.rows.reset_index()
+            f["ticker"] = r.ticker
+            frames.append(f[["date", "ticker", "close"]])
+    new = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["date", "ticker", "close"])
+    if len(new):
+        new = metrics.attach_fundamentals(new, fund)
+    if adjusted:
+        hist = hist[~hist["ticker"].isin(adjusted)]
+    if len(new):
+        keep = ~pd.MultiIndex.from_arrays([hist["date"], hist["ticker"]]).isin(
+            pd.MultiIndex.from_arrays([new["date"], new["ticker"]]))
+        hist = pd.concat([hist[keep], new], ignore_index=True)
+    hist = hist.sort_values(["date", "ticker"]).reset_index(drop=True)
+    changed_prices = bool(len(new)) or bool(adjusted)
+    if not changed_prices and not args.force:
+        log.error("No new price data at all (%s)", dict(counts))
+        write_if_changed(C.MONITOR_DIR / "daily_status.json",
+                         {"updated_at": utc_now_iso(), "session": session.isoformat(), "results": dict(counts),
+                          "failures": failures[:50], "snapshot_rows": 0})
+        return 1
+
+    # 5) snapshot for the session ----------------------------------------------------
+    snap = hist[hist["date"] == pd.Timestamp(session)].copy()
+    for col in C.SNAPSHOT_COLS:
+        if col not in snap.columns:
+            snap[col] = np.nan
+    snap = snap[C.SNAPSHOT_COLS]
+    valid_pe, valid_pb = int(snap["pe"].notna().sum()), int(snap["pb"].notna().sum())
+    log.info("Snapshot %s | rows %d | valid P/E %d | valid P/B %d", session, len(snap), valid_pe, valid_pb)
+
+    sector_agg = metrics.aggregate_snapshot(snap)
+    log.info("Sector summary (top 10 by count):\n" +
+             sector_agg[sector_agg["group"] != "VN-Index"].nlargest(10, "count")[
+                 ["group", "count", "valid_pe", "median_pe", "median_pb"]].to_string(index=False))
+
+    # 6) persist ----------------------------------------------------------------------
+    write_parquet_if_changed(C.TICKER_HIST_FILE, hist)
+
+    sect_path = C.SECTOR_HIST_FILE
+    if Path(sect_path).exists():
+        sect = pd.read_parquet(sect_path)
+        sect["date"] = pd.to_datetime(sect["date"])
+        sect = sect[sect["date"].dt.date != session]
+        combined = pd.concat([sect, sector_agg], ignore_index=True)
+    else:
+        combined = sector_agg
+    combined = combined.drop_duplicates(subset=["date", "group"], keep="last")
+    combined = combined.sort_values(["date", "group"]).reset_index(drop=True)
+    for col in metrics.SECTOR_AGG_COLS:
+        if col not in combined.columns:
+            combined[col] = np.nan
+    combined["date"] = pd.to_datetime(combined["date"])
+    write_parquet_if_changed(sect_path, combined[metrics.SECTOR_AGG_COLS])
+
+    csv_path = C.DAILY_DIR / f"pe_pb_{session.isoformat()}.csv"
+    snap.to_csv(csv_path, index=False, sep=";")
+    log.info("Daily CSV saved -> %s | sector history %d rows / %d days", csv_path, len(combined), combined["date"].nunique())
+
+    status = {"updated_at": utc_now_iso(), "session": session.isoformat(), "force": bool(args.force),
+              "universe": len(universe), "results": dict(counts), "adjusted": adjusted[:50],
+              "failures": failures[:50], "history_rows": len(hist),
+              "snapshot_rows": len(snap), "valid_pe": valid_pe, "valid_pb": valid_pb,
+              "no_session_bar": counts["no_session_bar"], "elapsed_s": round(time.time() - t0, 1)}
+    write_if_changed(C.MONITOR_DIR / "daily_status.json", status)
+
+    fail_rate = len(failures) / max(len(universe), 1)
+    if not len(snap):
+        log.error("Snapshot is empty — nothing was written for %s", session)
+        return 1
+    if fail_rate > 0.2:
+        log.error("Failure rate too high: %d/%d", len(failures), len(universe))
+        return 1
+    log.info("=== Daily pipeline complete | %s ===", session)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
