@@ -61,6 +61,15 @@ jobs:
           if [ "${{ inputs.force_run }}" = "true" ]; then FORCE="--force"; fi
           python scripts/daily_compute.py $FORCE
 
+      - name: Update index-scope valuations
+        run: |
+          # Membership comes from the API per scope; failures keep stored members.
+          # Non-fatal on purpose: a stale index lens must not red the core snapshot.
+          if ! python scripts/index_scope.py --refresh-constituents; then
+            echo "::warning::index_scope.py failed - index_history.parquet stays at its previous date"
+            echo "⚠️ Index-scope update failed; the dropdown will show the previous run's data." >> $GITHUB_STEP_SUMMARY
+          fi
+
       - name: Build GitHub Pages dashboard
         run: python scripts/build_dashboard.py
 
@@ -97,6 +106,12 @@ jobs:
               echo '```'
             else
               echo "⚠️ data/monitor/daily_status.json not found (pipeline did not run)"
+            fi
+            if [ -f data/monitor/index_status.json ]; then
+              echo '```json'
+              cat data/monitor/index_status.json
+              echo ''
+              echo '```'
             fi
             LATEST=$(ls -t data/daily/pe_pb_*.csv 2>/dev/null | head -1)
             if [ -n "$LATEST" ]; then

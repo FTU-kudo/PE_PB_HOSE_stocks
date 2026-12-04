@@ -99,6 +99,7 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 │   ├── store.py                        # parquet / JSON IO with change detection
 │   ├── fetch_fundamentals.py           # daily: universe → statements → derived JSON → parquet
 │   ├── daily_compute.py                # daily: close → PE/PB → sector agg → history
+│   ├── index_scope.py                  # daily: index membership → per-scope PE/PB history
 │   ├── backfill_5y_history.py          # manual: full-window history rebuild
 │   ├── recompute_point_in_time_history.py  # manual: no-look-ahead restatement of history
 │   ├── probe.py                        # connectivity probe for every endpoint (run first when a job fails)
@@ -111,6 +112,8 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 │   ├── fundamentals.parquet            # EPS, BVPS, shares, sector per ticker (daily; + exchange column)
 │   ├── ticker_history.parquet          # daily PE/PB per ticker  (appended)
 │   ├── sector_history.parquet          # daily sector aggregates (appended)
+│   ├── index_constituents.json         # index scope membership (refreshed from the API)
+│   ├── index_history.parquet           # daily per-scope aggregates for the dashboard dropdown
 │   ├── daily/
 │   │   └── pe_pb_YYYY-MM-DD.csv        # human-readable daily snapshot
 │   ├── statements/                     # raw quarterly statement JSON per ticker (created at runtime)
@@ -134,6 +137,7 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 | Data | Endpoint / file | Frequency | Script |
 |------|-----------------|-----------|--------|
 | Ticker universe | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?exchange=HSX\|HNX\|UPCOM` | Daily | `fetch_fundamentals.py` |
+| Index membership | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?index_code=VN30…` | Daily | `index_scope.py` |
 | Sector / ICB group | local `industry.csv` (+ sector-index lookup fallback) | Daily | `classification.py` |
 | Quarterly statements | `POST/GET https://ysradarapi.*/api/v3/vietstock/financial_statement/report` (`KQKD`, `CDKT`) | Daily | `statements.py` |
 | Shares outstanding | contributed-capital line inside the balance sheet | Daily | `fetch_fundamentals.py` |
@@ -143,6 +147,13 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 price sync, `data/ticker_history.parquet`, `data/sector_history.parquet` and both
 dashboards stay **HOSE-only** (`config.SNAPSHOT_EXCHANGES = {"HSX"}`). Non-HOSE stocks
 without an `industry.csv` entry are labelled `Unclassified`.
+
+**Index scopes:** `index_scope.py` builds a P/E & P/B lens for the 22 index scopes whose
+members have HOSE-listed price history (`config.INDEX_SCOPES`). HNX, UPCOM and HNX30 are
+deliberately absent: no price history is stored for their members, so any valuation number
+would be fabricated — breadth (MA / RSI / composite) for all 25 indexes including those
+lives in the sibling market-breadth tracker. A scope refresh that fails keeps the previous
+membership, and the dashboard dropdown simply disappears until the first successful run.
 | Daily close price | `GET {BASE}/v2/tradingview/history` (thousand VND, vendor-adjusted) | Daily | `daily_compute.py` |
 
 Prices are returned in **thousand VND** and are dividend/bonus-share adjusted by the vendor.
@@ -171,6 +182,7 @@ Values are set to `NaN`, not capped, so sector medians are never skewed by outli
 | **Sector P/E bar chart** | Horizontal bars, colour-coded green→blue→yellow→red |
 | **Sector P/B bar chart** | Same layout, purple palette |
 | **30-day P/E trend** | Line chart for top 8 sectors by stock count |
+| **Index valuation** | Dropdown over 22 index scopes (HOSE, VN30, VN100, …): weighted & median P/E, P/B, member count, 1-year trend |
 | **All HOSE stocks** | Sortable / filterable DataTable — ~400 rows, 7 columns |
 
 Both dashboards are generated from the same payload (`docs/data_latest.json`):

@@ -81,6 +81,20 @@ SECTOR_INDEX_NAMES = {
     "VNCONS": "Consumer Staples", "VNENE": "Energy", "VNHEAL": "Health Care", "VNIND": "Industrials",
     "VNMAT": "Materials", "VNREAL": "Real Estate", "VNUTI": "Utilities",
 }
+# Dropdown lenses over the STORED HOSE price history (code -> label). A scope's valuation
+# = statistics of its members that have HOSE-listed price rows, so scopes whose members
+# are entirely outside SNAPSHOT_EXCHANGES (HNX, UPCOM, HNX30) are omitted: no history is
+# stored for them and any number shown would be fabricated. Breadth for all 25 indexes
+# (incl. those) lives in the sibling VN_indexes_market_breadth repo.
+INDEX_SCOPES = {
+    "HOSE": "HOSE",
+    "VN30": "VN30", "VN100": "VN100", "VNALL": "VNALL", "VNXALL": "VNXALL", "VNX50": "VNX50",
+    "VNMID": "VNMID", "VNSML": "VNSML",
+    "VNFIN": "VNFIN", "VNFINLEAD": "VNFINLEAD", "VNFINSELECT": "VNFINSELECT",
+    "VNIT": "VNIT", "VNCOND": "VNCOND", "VNCONS": "VNCONS", "VNENE": "VNENE", "VNHEAL": "VNHEAL",
+    "VNIND": "VNIND", "VNMAT": "VNMAT", "VNREAL": "VNREAL", "VNUTI": "VNUTI",
+    "VNDIAMOND": "VNDIAMOND", "VNSI": "VNSI",
+}
 UNCLASSIFIED = "Unknown"
 
 # ---- Artifact paths ------------------------------------------------------------------
@@ -93,6 +107,8 @@ STATEMENTS_DIR = DATA / "statements"          # raw KQKD/CDKT statements per sym
 FUND_DERIVED_DIR = DATA / "fundamentals"      # derived per-symbol quarter records (P/E, P/B inputs)
 MONITOR_DIR = DATA / "monitor"                # run status / failure diagnostics (JSON)
 DOCS_DIR = ROOT / "docs"
+INDEX_FILE = DATA / "index_constituents.json"        # scope -> {label, members} refreshed from list_stock_info
+INDEX_HIST_FILE = DATA / "index_history.parquet"     # per date per scope aggregates (sector_history shape)
 DASHBOARD_FILE = DOCS_DIR / "index.html"
 JSON_FILE = DOCS_DIR / "data_latest.json"
 
