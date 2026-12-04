@@ -65,6 +65,15 @@ class SyncResult:
     status: str                       # updated | adjusted | unchanged | up_to_date | no_session_bar | empty | failed
     rows: pd.DataFrame | None = None  # index=date, column=close (full VND) — rows to write / replace
     error: str | None = None
+    note: str | None = None           # overlap rel stats, committed to daily_status.json for diagnosis
+
+
+# A vendor-wide restatement (new adjustment regime) shows up as EVERY ticker mismatching its
+# overlap at once. Inline full re-downloads for the whole universe then storm the API, get
+# rate-limited and the failure-rate gate kills the run. Cap the inline re-downloads instead
+# and point the operator at the paced rebuild tool.
+def storm_threshold(universe_size: int) -> int:
+    return max(C.STORM_MIN_TICKERS, int(C.STORM_PCT * universe_size))
 
 
 # ---------------------------------------------------------------- helpers
@@ -82,7 +91,14 @@ def load_fundamentals() -> pd.DataFrame | None:
         if col not in df.columns:
             log.error("Column '%s' missing from %s. Available: %s", col, path, list(df.columns))
             return None
-    age = (now_vn().date() - datetime.fromtimestamp(path.stat().st_mtime, C.TZ).date()).days
+    # mtime lies on CI: a fresh checkout touches every file, so prefer the recorded fetch date.
+    age = None
+    if "fetched_date" in df.columns:
+        fd = pd.to_datetime(df["fetched_date"], errors="coerce", utc=True).max()
+        if pd.notna(fd):
+            age = (now_vn().date() - fd.tz_convert(C.TZ).date()).days
+    if age is None:
+        age = (now_vn().date() - datetime.fromtimestamp(path.stat().st_mtime, C.TZ).date()).days
     if age > C.FUND_STALE_DAYS:
         log.warning("Fundamentals cache is %d days old — run scripts/fetch_fundamentals.py", age)
     log.info("Fundamentals: %d tickers | valid EPS %d | valid BVPS %d | valid shares %d | cache age %d d",
@@ -114,7 +130,7 @@ def bars_to_close_frame(bars: list[dict]) -> pd.DataFrame:
 
 
 def sync_symbol(client: YuantaClient, ticker: str, stored: pd.DataFrame | None, now, session: date,
-                final: bool, full_start: date) -> SyncResult:
+                final: bool, full_start: date, storm: dict | None = None) -> SyncResult:
     """Incremental history sync for one stock (port of the sibling collector's sync rules)."""
     try:
         have = stored is not None and not stored.empty
@@ -133,18 +149,34 @@ def sync_symbol(client: YuantaClient, ticker: str, stored: pd.DataFrame | None, 
         if new.empty:
             return SyncResult(ticker, "unchanged" if have else "empty")
 
+        note = None
         adjusted = False
         if have:
             common = stored.index.intersection(new.index)
             if len(common):
                 rel = (stored.loc[common, "close"] / new.loc[common, "close"] - 1).abs()
                 adjusted = bool((rel > C.ADJUSTMENT_TOL).any())
+                if adjusted:
+                    med = float(rel.median())
+                    note = f"rel med={med:.4g} min={float(rel.min()):.4g} max={float(rel.max()):.4g}"
+                    if med > 100:
+                        # ratio ~1000x (stored full VND vs a unit change at the vendor): a unit or
+                        # precision anomaly, NOT a price adjustment - re-downloading would corrupt
+                        # the series, so fail loudly instead and leave the stored rows alone.
+                        log.error("%s: overlap ratio ~%.0fx (median |rel| %.0f) - unit/precision anomaly, not re-downloading",
+                                  ticker, med + 1.0, med)
+                        return SyncResult(ticker, "failed", error=f"unit anomaly: median |rel| {med:.0f}", note=note)
+                    if storm is not None and storm.get("capped"):
+                        return SyncResult(ticker, "failed",
+                                          error="needs_backfill: inline re-download capped during adjustment storm",
+                                          note=note)
         if adjusted:
-            log.warning("%s: overlap mismatch -> full re-download from %s (price adjustment)", ticker, full_start)
+            log.warning("%s: overlap mismatch -> full re-download from %s (price adjustment) [%s]",
+                        ticker, full_start, note)
             full = fetch(full_start)
             if full.empty:
                 return SyncResult(ticker, "failed", error="re-fetch returned no bars")
-            return SyncResult(ticker, "adjusted", full)
+            return SyncResult(ticker, "adjusted", full, note=note)
         if have:
             fresh_dates = new.index.difference(stored.index)
             if not len(fresh_dates):
@@ -230,8 +262,9 @@ def main(argv: list[str] | None = None) -> int:
     full_start = (now.date() - timedelta(days=int(C.BACKFILL_YEARS) * 365 + 10))
 
     results: list[SyncResult] = []
+    storm = {"adjusted": 0, "capped": False}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        fut_ticker = {ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start): t
+        fut_ticker = {ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start, storm): t
                       for t in universe}
         for i, f in enumerate(as_completed(fut_ticker), 1):
             ticker = fut_ticker[f]
@@ -243,11 +276,28 @@ def main(argv: list[str] | None = None) -> int:
                 log.exception("uncaught crash while syncing %s", ticker)
                 r = SyncResult(ticker, "failed", error=f"uncaught {type(e).__name__}: {e}"[:300])
             results.append(r)
+            if r.status == "adjusted":
+                storm["adjusted"] += 1
+                if not storm["capped"] and storm["adjusted"] > storm_threshold(len(universe)):
+                    storm["capped"] = True
+                    log.error("adjustment storm: %d/%d tickers mismatch their overlap at once - capping inline "
+                              "full re-downloads; the rest are marked needs_backfill", storm["adjusted"], len(universe))
             if i % 100 == 0:
                 log.info("progress %d/%d (%.0fs)", i, len(universe), time.time() - t0)
     counts = Counter(r.status for r in results)
     failures = sorted(({"ticker": r.ticker, "error": r.error} for r in results if r.status == "failed"),
                       key=lambda x: x["ticker"])
+    if storm["capped"]:
+        samples = [{"ticker": r.ticker, "note": r.note} for r in results if r.note][:8]
+        write_if_changed(C.MONITOR_DIR / "daily_status.json",
+                         {"updated_at": utc_now_iso(), "session": session.isoformat(),
+                          "results": dict(counts), "failures": failures[:50], "snapshot_rows": 0,
+                          "adjustment_storm": True, "adjusted_samples": samples})
+        log.error("vendor appears to have restated its price history (%d tickers mismatched at once). "
+                  "Run scripts/backfill_5y_history.py (paced, one writer) to rebuild in one pass; "
+                  "see data/monitor/daily_status.json adjusted_samples for the overlap ratios.",
+                  storm["adjusted"])
+        return 3
     adjusted = sorted(r.ticker for r in results if r.status == "adjusted")
     log.info("history sync: %s | adjusted: %d | %.0fs", dict(counts), len(adjusted), time.time() - t0)
 
@@ -316,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
     status = {"updated_at": utc_now_iso(), "session": session.isoformat(), "force": bool(args.force),
               "universe": len(universe), "results": dict(counts), "adjusted": adjusted[:50],
               "failures": failures[:50], "history_rows": len(hist),
+              "adjusted_samples": [{"ticker": r.ticker, "note": r.note} for r in results if r.note][:8],
               "snapshot_rows": len(snap), "valid_pe": valid_pe, "valid_pb": valid_pb,
               "no_session_bar": counts["no_session_bar"], "elapsed_s": round(time.time() - t0, 1)}
     write_if_changed(C.MONITOR_DIR / "daily_status.json", status)

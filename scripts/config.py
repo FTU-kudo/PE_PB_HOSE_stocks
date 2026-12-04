@@ -52,6 +52,8 @@ HTTP_RETRIES = 5
 MAX_WORKERS = 8
 SESSION_FINAL_AT = time(15, 15)   # bars dated "today" are dropped before this time (ICT)
 OVERLAP_DAYS = 15                 # re-fetched each daily run to detect price adjustments
+STORM_MIN_TICKERS = 20          # inline full re-downloads capped once MORE than this many tickers
+STORM_PCT = 0.25                # ... mismatch their overlap at once (vendor-wide restatement)
 ADJUSTMENT_TOL = 1e-4             # relative close mismatch that triggers a full re-download
 SAFE_NAME = r"^[A-Za-z0-9_.\-]{1,32}$"
 
