@@ -98,12 +98,15 @@ jobs:
         if: inputs.publish_dashboard == 'true' && steps.probe.outcome == 'success' && (steps.fetch.outcome == 'success' || steps.fetch.outputs.rc == '1')
         continue-on-error: true
         run: |
+          # Default to failure so ANY error below (daily_compute, i18n gate, build_dashboard) trips
+          # the final fail-step even though this step has continue-on-error: true.
+          echo "rc=1" >> "$GITHUB_OUTPUT"
           set +e
           python scripts/daily_compute.py
           rc=$?
           set -e
-          echo "rc=$rc" >> "$GITHUB_OUTPUT"
           if [ "$rc" != "0" ]; then
+            echo "rc=$rc" >> "$GITHUB_OUTPUT"
             echo "::warning::daily_compute exited $rc — keeping previous docs/ build"
             exit "$rc"
           fi
@@ -111,12 +114,15 @@ jobs:
           # quiet evening run would push a timestamp-only docs/ change and redeploy Vercel for nothing.
           if [ -z "$(git status --porcelain -- data/ticker_history.parquet data/sector_history.parquet)" ]; then
             echo "No price or ratio changes — dashboard already up to date."
+            echo "rc=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! python scripts/index_scope.py --refresh-constituents; then
             echo "::warning::index_scope.py failed — index dropdown keeps its previous data"
           fi
+          python -m pytest tests/test_i18n.py -q
           python scripts/build_dashboard.py
+          echo "rc=0" >> "$GITHUB_OUTPUT"
           echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push statements + fundamentals

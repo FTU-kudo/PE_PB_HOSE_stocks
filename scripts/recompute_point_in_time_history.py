@@ -165,8 +165,8 @@ def main(argv: list[str] | None = None) -> int:
         frames.append(r)
 
     full = pd.concat(frames, ignore_index=True)
-    mask_vin = full["ticker"].isin(C.VINGROUP_TICKERS)
-    full.loc[mask_vin, "group"] = C.VINGROUP_GROUP
+    # Repair 'Unknown' / blank labels across the whole history for tickers the ICB dump covers.
+    metrics.fill_unknown_classification(full)
     full = metrics.apply_guardrails(full)
     full = full[C.SNAPSHOT_COLS].sort_values(["date", "ticker"]).reset_index(drop=True)
 

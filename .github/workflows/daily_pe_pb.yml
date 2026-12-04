@@ -79,6 +79,10 @@ jobs:
             echo "⚠️ Index-scope update failed; the dropdown will show the previous run's data." >> $GITHUB_STEP_SUMMARY
           fi
 
+      - name: Validate translations on fresh data
+        if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
+        run: python -m pytest tests/test_i18n.py -q
+
       - name: Build GitHub Pages dashboard
         if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
         run: python scripts/build_dashboard.py

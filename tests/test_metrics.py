@@ -50,6 +50,49 @@ def test_attach_fundamentals_unknown_sector_and_missing_ticker():
     assert out.loc["AAA", "pe"] == 100.0
 
 
+def test_missing_fundamentals_row_keeps_icb_classification(tmp_path, monkeypatch):
+    """GDA/BMJ/HIO regression: a stock without a fundamentals.parquet row (new listing or missing
+    statements) must still be bucketed into its real ICB sector/industry from industry.csv, not
+    collapsed into 'Unknown'. Explicit non-Unknown values in fund still take precedence."""
+    icb_csv = tmp_path / "industry.csv"
+    icb_csv.write_text(
+        "symbol,organ_name,com_type_code,icb_level,icb_code,icb_name\n"
+        "GDA,Ton Dong A,CT,2,1700,Tài nguyên Cơ bản\n"
+        "GDA,Ton Dong A,CT,3,1750,Kim loại\n"
+        "GDA,Ton Dong A,CT,4,1757,Thép và sản phẩm thép\n"
+        "VIC,Vingroup,CT,2,8600,Bất động sản\n"
+        "VIC,Vingroup,CT,4,8633,Bất động sản\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(C, "ICB_FILE", icb_csv)
+    monkeypatch.setattr(C, "FLAT_INDUSTRY_FILE", tmp_path / "missing_sectors.csv")
+
+    fund = _fund({
+        "AAA": {"eps_ttm": 100.0, "bvps": 50.0, "shares": 1.0,
+                "sector": "Ngân hàng", "industry": "Ngân hàng", "group": "Ngân hàng"},
+        "VIC": {"eps_ttm": 50.0, "bvps": 200.0, "shares": 1.0,
+                "sector": "Bất động sản", "industry": "", "group": "Bất động sản"},
+    })
+    rows = pd.DataFrame({"date": [date(2026, 11, 30)] * 4,
+                         "ticker": ["GDA", "AMY", "AAA", "VIC"],
+                         "close": [10000.0, 46100.0, 10000.0, 10000.0]})
+    out = metrics.attach_fundamentals(rows, fund).set_index("ticker")
+
+    assert out.loc["GDA", "sector"] == "Tài nguyên Cơ bản"
+    assert out.loc["GDA", "industry"] == "Thép và sản phẩm thép"
+    assert out.loc["GDA", "group"] == "Tài nguyên Cơ bản"
+    assert pd.isna(out.loc["GDA", "pe"]) and pd.isna(out.loc["GDA", "pb"])
+
+    # Not in fund AND not in any ICB file -> genuinely Unknown (must have an EN translation too).
+    for col in ("sector", "industry", "group"):
+        assert out.loc["AMY", col] == C.UNCLASSIFIED
+
+    # Explicit fund sector wins over ICB; blank fund industry is backfilled from ICB.
+    assert out.loc["AAA", "sector"] == "Ngân hàng"
+    assert out.loc["VIC", "industry"] == "Bất động sản"
+    assert out.loc["VIC", "group"] == C.VINGROUP_GROUP
+
+
 def test_aggregate_snapshot_hand_computed():
     # G1: A pe 10 (mc 1e6, ern 1e5), B pe 20 (mc 1e6, ern 5e4)  -> weighted 2e6/1.5e5 = 13.333, median 15
     # G2: C with shares 0 -> counted in median but excluded from the weighted sums
