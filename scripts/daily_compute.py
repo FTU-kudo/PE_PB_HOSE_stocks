@@ -231,9 +231,17 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[SyncResult] = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        futs = [ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start) for t in universe]
-        for i, f in enumerate(as_completed(futs), 1):
-            r = f.result()
+        fut_ticker = {ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start): t
+                      for t in universe}
+        for i, f in enumerate(as_completed(fut_ticker), 1):
+            ticker = fut_ticker[f]
+            try:
+                r = f.result()
+            except Exception as e:  # noqa: BLE001 - sync_symbol catches the expected errors; anything
+                # else (malformed bar, pandas dtype surprise, ...) must not abort the whole publish:
+                # the traceback goes to the job log and the ticker lands in `failures`.
+                log.exception("uncaught crash while syncing %s", ticker)
+                r = SyncResult(ticker, "failed", error=f"uncaught {type(e).__name__}: {e}"[:300])
             results.append(r)
             if i % 100 == 0:
                 log.info("progress %d/%d (%.0fs)", i, len(universe), time.time() - t0)
