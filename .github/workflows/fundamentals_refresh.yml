@@ -26,6 +26,10 @@ on:
         description: 'Optional exchange codes (default HSX,HNX,UPCOM)'
         required: false
         default: ''
+      publish_dashboard:
+        description: 'Also sync closes, recompute P/E & P/B + index scopes, and publish docs/ (auto-deploys Vercel)'
+        required: false
+        default: 'true'
 
 concurrency:
   group: market-data-update
@@ -89,6 +93,32 @@ jobs:
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
           exit "$rc"
 
+      - name: Recompute P/E, P/B & build dashboard
+        id: publish
+        if: inputs.publish_dashboard == 'true' && steps.probe.outcome == 'success' && (steps.fetch.outcome == 'success' || steps.fetch.outputs.rc == '1')
+        continue-on-error: true
+        run: |
+          set +e
+          python scripts/daily_compute.py
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$rc" != "0" ]; then
+            echo "::warning::daily_compute exited $rc — keeping previous docs/ build"
+            exit "$rc"
+          fi
+          # Only rebuild index scopes + docs/ when prices or ratios actually changed; otherwise a
+          # quiet evening run would push a timestamp-only docs/ change and redeploy Vercel for nothing.
+          if [ -z "$(git status --porcelain -- data/ticker_history.parquet data/sector_history.parquet)" ]; then
+            echo "No price or ratio changes — dashboard already up to date."
+            exit 0
+          fi
+          if ! python scripts/index_scope.py --refresh-constituents; then
+            echo "::warning::index_scope.py failed — index dropdown keeps its previous data"
+          fi
+          python scripts/build_dashboard.py
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
       - name: Commit and push statements + fundamentals
         if: always()
         run: |
@@ -97,6 +127,7 @@ jobs:
           RC="${{ steps.fetch.outputs.rc }}"
           if [ "${{ steps.fetch.outcome }}" = "success" ] || [ "$RC" = "1" ]; then
             git add data/
+            if [ "${{ steps.publish.outputs.built }}" = "true" ]; then git add docs/; fi
             MSG="🔄 Fundamentals refresh"
           else
             # Probe failed or nothing usable: commit diagnostics only, never a half-built parquet.
@@ -142,10 +173,19 @@ jobs:
               echo '```'
               echo "</details>"
             fi
+            if [ "${{ steps.publish.outputs.built }}" = "true" ] && [ -f data/monitor/daily_status.json ]; then
+              echo "<details><summary>Published P/E &amp; P/B snapshot</summary>"
+              echo ''
+              echo '```json'
+              cat data/monitor/daily_status.json
+              echo ''
+              echo '```'
+              echo "</details>"
+            fi
           } >> $GITHUB_STEP_SUMMARY
 
       - name: Fail if probe or collection had errors
-        if: steps.probe.outcome == 'failure' || (steps.fetch.outcome == 'failure' && steps.fetch.outputs.rc != '1') || steps.fetch.outputs.rc == '1'
+        if: steps.probe.outcome == 'failure' || (steps.fetch.outcome == 'failure' && steps.fetch.outputs.rc != '1') || steps.fetch.outputs.rc == '1' || (steps.publish.outcome == 'failure' && steps.publish.outputs.rc != '0')
         run: |
-          echo "::error::Fundamentals refresh did not finish cleanly (probe=${{ steps.probe.outcome }}, fetch_rc=${{ steps.fetch.outputs.rc }}) — successful files were committed; see data/monitor/."
+          echo "::error::Fundamentals refresh did not finish cleanly (probe=${{ steps.probe.outcome }}, fetch_rc=${{ steps.fetch.outputs.rc }}, publish_rc=${{ steps.publish.outputs.rc }}) — successful files were committed; see data/monitor/."
           exit 1

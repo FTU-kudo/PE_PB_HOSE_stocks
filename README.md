@@ -255,17 +255,29 @@ If you ever re-create the Vercel project: Framework Preset = **Other**, **Root D
 environment variables. Do not add a root `vercel.json` with a `buildCommand` on top of dashboard
 output overrides — Vercel rejects that combination.
 
-### 4 — First manual run (in order)
+### 4 — Manual runs (which workflow updates Vercel, and in what order)
 
-```
-Actions → 🔄 Fundamentals Refresh → Run workflow   (first run downloads full statement history for ~1500 tickers; allow ~2–4 h)
-Actions → 📊 Daily P/E & P/B Update      → Run workflow   (wait ~3 min)
-```
+There is **no separate Vercel workflow**: any workflow that pushes updated `docs/` to `main`
+triggers both GitHub Pages and Vercel automatically (~30–60 s after the push).
 
-Optionally run **🧹 Backfill History** (`backfill_history.yml`) once to rebuild the full
-5-year price history after a source change.
+1. **Fast daily refresh (~2–5 min)** — latest closes + P/E & P/B from cached fundamentals:
+   `Actions → 📊 Daily P/E & P/B Update → Run workflow` on `main` (leave `force_run = false`;
+   set `true` only to force-rebuild the current session and `docs/`).
+2. **Fresh statements + P/E & P/B (first run ~1–4 h, later runs minutes)**:
+   `Actions → 🔄 Fundamentals Refresh → Run workflow` on `main`
+   (`mode = incremental`, `publish_dashboard = true`). The first run on an empty
+   `data/statements/` folder automatically walks full history. With `publish_dashboard = true`
+   (default) it then syncs closes, recomputes P/E & P/B — including on weekends/holidays when
+   there is no new price bar but `fundamentals.parquet` changed — updates index scopes, builds
+   `docs/`, and pushes once. Set `publish_dashboard = false` only when testing with `symbols`/`limit`.
+3. **Full 5-year point-in-time history rebuild (optional, once after a big statement refresh)**:
+   `Actions → 📜 Rebuild price history → Run workflow` on `main`. Re-downloads 5y OHLCV,
+   recomputes no-look-ahead sector & index-scope history from stored statements, builds `docs/`,
+   and pushes.
 
-After step 4, `docs/index.html` is replaced by the live dashboard.
+Run them one at a time (they share the `market-data-update` concurrency lock, so a second run
+queues safely behind the first). Note: `daily_compute.py` always publishes the full HOSE universe;
+`symbols`/`limit` only restrict which tickers' statements are re-fetched.
 From Monday onward everything runs on schedule automatically.
 
 ---

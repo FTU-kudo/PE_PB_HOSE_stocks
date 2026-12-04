@@ -35,6 +35,7 @@ Exit codes: 0 ok (incl. "no new session") | 1 partial failures | 2 fatal
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import sys
 import time
@@ -121,6 +122,19 @@ def latest_session(client: YuantaClient, now) -> date:
     if not bars:
         raise YuantaAPIError(f"no {C.BENCHMARK} bars in the last 45 days — cannot determine the session date")
     return bars[-1]["date"]
+
+
+def fundamentals_fingerprint() -> str | None:
+    """SHA-256 of data/fundamentals.parquet (rewritten only when its bytes change).
+
+    Stored in daily_status.json so a run right after Fundamentals Refresh — even on a weekend
+    or holiday with no new price bar — knows the EPS/BVPS inputs changed and recomputes the
+    latest session's ratios instead of exiting 'no new session' with stale P/E & P/B.
+    """
+    p = Path(C.FUND_FILE)
+    if not p.exists():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
 def bars_to_close_frame(bars: list[dict]) -> pd.DataFrame:
@@ -303,10 +317,18 @@ def _main(argv: list[str] | None = None) -> int:
 
     hist = load_history()
     last_stored = hist["date"].max().date() if len(hist) else None
-    if last_stored is not None and session <= last_stored and not args.force:
-        log.info("No new trading session (stored through %s). Nothing to do — use --force to recompute anyway.",
+    prev_status = read_json(C.MONITOR_DIR / "daily_status.json", {}) or {}
+    fund_hash = fundamentals_fingerprint()
+    prev_hash = prev_status.get("fundamentals_sha256")
+    # prev_hash None = status predates hash tracking, so stored ratios have never been reconciled
+    # against this fundamentals parquet yet; reconcile once, then idempotent on later runs.
+    fundamentals_changed = bool(fund_hash and prev_hash != fund_hash)
+    if last_stored is not None and session <= last_stored and not args.force and not fundamentals_changed:
+        log.info("No new trading session (stored through %s) and fundamentals unchanged. Nothing to do.",
                  last_stored)
         return 0
+    if fundamentals_changed and last_stored is not None and session <= last_stored:
+        log.info("Fundamentals cache changed since the last compute — refreshing %s ratios.", session)
 
     # 2) fundamentals + universe ----------------------------------------------------
     fund = load_fundamentals()
@@ -405,7 +427,20 @@ def _main(argv: list[str] | None = None) -> int:
             pd.MultiIndex.from_arrays([new["date"], new["ticker"]]))
         hist = pd.concat([hist[keep], new], ignore_index=True)
     hist = hist.sort_values(["date", "ticker"]).reset_index(drop=True)
-    changed_prices = bool(len(new)) or bool(adjusted)
+    refreshed_snapshot = False
+    if last_stored is not None and session <= last_stored and (args.force or fundamentals_changed) and len(hist):
+        # Re-enrich ONLY the latest session's rows from current fundamentals. Previously --force
+        # left stored ratios untouched when there were no new price bars. Earlier days keep their
+        # stored basis so point-in-time history is never overwritten with flat latest filings.
+        m = hist["date"] == pd.Timestamp(session)
+        if m.any():
+            ref = metrics.attach_fundamentals(hist.loc[m, ["date", "ticker", "close"]], fund)
+            for col in C.SNAPSHOT_COLS:
+                if col not in ("date", "ticker", "close"):
+                    hist.loc[m, col] = ref[col].to_numpy()
+            refreshed_snapshot = True
+            log.info("Recomputed %d session rows from current fundamentals", int(m.sum()))
+    changed_prices = bool(len(new)) or bool(adjusted) or refreshed_snapshot
     if not changed_prices and not args.force:
         log.error("No new price data at all (%s)", dict(counts))
         write_if_changed(C.MONITOR_DIR / "daily_status.json",
@@ -456,6 +491,7 @@ def _main(argv: list[str] | None = None) -> int:
     log.info("Daily CSV saved -> %s | sector history %d rows / %d days", csv_path, len(combined), combined["date"].nunique())
 
     status = {"updated_at": utc_now_iso(), "session": session.isoformat(), "force": bool(args.force),
+              "fundamentals_sha256": fund_hash, "fundamentals_refreshed": refreshed_snapshot,
               "universe": len(universe), "results": dict(counts), "adjusted": adjusted[:50],
               "failures": failures[:50], "history_rows": len(hist),
               "adjusted_samples": [{"ticker": r.ticker, "note": r.note} for r in results if r.note][:8],
