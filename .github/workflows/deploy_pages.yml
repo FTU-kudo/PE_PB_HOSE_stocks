@@ -66,7 +66,7 @@ jobs:
             echo "administration rights that \`GITHUB_TOKEN\` can never hold (actions/configure-pages#40)."
             echo "The workflow token received HTTP ${code} on \`GET /pages\`."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error title=GitHub Pages not enabled::One-time owner action required — Settings → Pages → Source: GitHub Actions (full steps in the job summary). Workflow token got HTTP ${code} on GET /pages."
+          echo "::error title=GitHub Pages not enabled::One-time owner action required — open https://github.com/${{ github.repository }}/settings/pages and set Source: GitHub Actions (full steps in the job summary). Workflow token got HTTP ${code} on GET /pages."
           exit 1
 
       - name: Setup Pages
