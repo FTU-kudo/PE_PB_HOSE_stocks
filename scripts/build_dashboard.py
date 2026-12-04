@@ -16,6 +16,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.config import (
     VINGROUP_TICKERS, VINGROUP_GROUP,
     TICKER_HIST_FILE, SECTOR_HIST_FILE,
+    INDEX_HIST_FILE, INDEX_SCOPES,
     DOCS_DIR
 )
 
@@ -164,6 +165,14 @@ UI_STR = {
         'desel_all': '❌ Deselect all',
         'sel_vnidx': '📈 VN-Index only',
         'trend_msg': 'Trend appears after the second trading day.',
+        'idx_title': '🔍 Index Valuation',
+        'idx_sub': 'Pick an index scope to see its P/E & P/B. Members without HOSE-listed price history are excluded.',
+        'idx_members': 'Members with data',
+        'idx_weighted': 'Weighted P/E',
+        'idx_median': 'Median P/E',
+        'idx_wpb': 'Weighted P/B',
+        'idx_medpb': 'Median P/B',
+        'idx_msg': 'Index history not available yet.',
         'all_stocks': '📋 All HOSE Stocks',
         'ticker': 'Ticker',
         'close_vnd': 'Close (VND)',
@@ -214,6 +223,14 @@ UI_STR = {
         'desel_all': '❌ Bỏ chọn tất cả',
         'sel_vnidx': '📈 Chỉ chọn VN-Index',
         'trend_msg': 'Xu hướng sẽ xuất hiện sau ngày giao dịch thứ 2.',
+        'idx_title': '🔍 Định Giá Theo Rổ Chỉ Số',
+        'idx_sub': 'Chọn rổ chỉ số để xem P/E & P/B. Thành viên chưa có lịch sử giá trên HOSE sẽ bị loại trừ.',
+        'idx_members': 'Thành viên có dữ liệu',
+        'idx_weighted': 'P/E Theo Vốn Hóa',
+        'idx_median': 'P/E Trung Vị',
+        'idx_wpb': 'P/B Theo Vốn Hóa',
+        'idx_medpb': 'P/B Trung Vị',
+        'idx_msg': 'Chưa có lịch sử định giá theo rổ chỉ số.',
         'all_stocks': '📋 Toàn bộ cổ phiếu HOSE',
         'ticker': 'Mã CP',
         'close_vnd': 'Giá Đóng Cửa (VNĐ)',
@@ -263,6 +280,47 @@ def load_data():
             sect_h[sect_h["date"] >= c5y].copy(),
             ld)
 
+def load_index_hist():
+    """Per-scope index aggregates from index_scope.py; None when the file is absent
+    (first deploy before the daily job has produced it)."""
+    if not Path(INDEX_HIST_FILE).exists():
+        return None
+    ixh = pd.read_parquet(INDEX_HIST_FILE)
+    ixh["date"] = pd.to_datetime(ixh["date"])
+    return ixh
+
+IDX_TREND_CAP = 250   # trading days of per-scope history shipped to the browser
+
+def build_index_payload(ixh):
+    """{scopes: [latest snapshot per scope], trend: {code: {dates, wpe, wpb, pe, pb, count}}}.
+    Trend is capped to the most recent IDX_TREND_CAP sessions per scope to keep the
+    embedded JSON small; the snapshot always covers the latest stored date per scope."""
+    if ixh is None or ixh.empty:
+        return None
+    ixh = ixh.copy()
+    ixh["date"] = pd.to_datetime(ixh["date"])   # index_history stores dates as strings
+    scopes, trend = [], {}
+    for code, sub in ixh.groupby("group"):
+        sub = sub.sort_values("date")
+        latest = sub.iloc[-1]
+        scopes.append({"code": code, "label": INDEX_SCOPES.get(code, code),
+                       "count": int(latest["count"]),
+                       "valid_pe": int(latest["valid_pe"]), "valid_pb": int(latest["valid_pb"]),
+                       "median_pe": _safe(latest["median_pe"]), "median_pb": _safe(latest["median_pb"]),
+                       "weighted_pe": _safe(latest["weighted_pe"]), "weighted_pb": _safe(latest["weighted_pb"]),
+                       "p25_pe": _safe(latest["p25_pe"]), "p75_pe": _safe(latest["p75_pe"]),
+                       "date": latest["date"].strftime("%Y-%m-%d")})
+        tail = sub.tail(IDX_TREND_CAP)
+        trend[code] = {"dates": tail["date"].dt.strftime("%Y-%m-%d").tolist(),
+                       "wpe": [_safe(v) for v in tail["weighted_pe"]],
+                       "wpb": [_safe(v) for v in tail["weighted_pb"]],
+                       "pe": [_safe(v) for v in tail["median_pe"]],
+                       "pb": [_safe(v) for v in tail["median_pb"]],
+                       "count": [int(v) for v in tail["count"]]}
+    scopes.sort(key=lambda s: (s["code"] != "HOSE", s["code"]))   # HOSE first, then alphabetical
+    return {"scopes": scopes, "trend": trend,
+            "last_date": ixh["date"].max().strftime("%Y-%m-%d")}
+
 def translate_df(df, lang):
     if lang == "en":
         if "group" in df.columns: df["group"] = df["group"].map(lambda x: SECTOR_TRANSLATION.get(x, x))
@@ -270,7 +328,7 @@ def translate_df(df, lang):
         if "industry" in df.columns: df["industry"] = df["industry"].map(lambda x: INDUSTRY_TRANSLATION.get(x, x))
     return df
 
-def build_payload(tl, t5y, sl, s5y, ld, lang):
+def build_payload(tl, t5y, sl, s5y, ld, lang, ixh=None):
     tl = translate_df(tl.copy(), lang)
     sl = translate_df(sl.copy(), lang)
     s5y = translate_df(s5y.copy(), lang)
@@ -319,7 +377,8 @@ def build_payload(tl, t5y, sl, s5y, ld, lang):
     if "shares" not in tl.columns: tl["shares"] = 0
     tickers = _records(tl[[c for c in tbl if c in tl.columns]].sort_values("pe", na_position="last"))
     return {"market": market, "vingroup": vingroup, "sectors": sectors,
-            "trend": trend, "tickers": tickers}
+            "trend": trend, "tickers": tickers,
+            "indexes": build_index_payload(ixh)}
 
 def get_html(lang):
     ui = UI_STR[lang]
@@ -404,6 +463,19 @@ table.dataTable tbody tr:hover td{{background:var(--hover)!important}}
     <div class="card"><div class="lbl">{ui['hose_pb']}</div><div class="big" id="mkt-pb">—</div><div class="sub">{ui['all_hose']}</div></div>
   </div>
 
+  <div class="card mb8" id="idx-card" style="display:none">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <div class="sec" style="margin:0">{ui['idx_title']}</div>
+      <select id="idx-select" style="padding:6px 10px;border-radius:8px;background:var(--card2);color:var(--text);border:1px solid var(--border);font-size:.85rem;cursor:pointer"></select>
+    </div>
+    <div class="sec-sub" style="margin-top:8px">{ui['idx_sub']}</div>
+    <div id="idx-stats" style="display:flex;flex-wrap:wrap;gap:10px;margin:12px 0"></div>
+    <div style="position:relative;height:320px;width:100%">
+      <canvas id="chart-index"></canvas>
+    </div>
+    <p id="idx-msg" style="color:var(--dim);font-size:.75rem;margin-top:8px"></p>
+  </div>
+
   <div class="card mb8">
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px">
       <span class="sec">{ui['vingroup']}</span><span class="vg-badge">{ui['special_group']}</span>
@@ -472,7 +544,7 @@ const charts={{}};
 const PAL=['#38bdf8','#818cf8','#34d399','#fbbf24','#f87171','#a78bfa','#fb923c','#4ade80','#f472b6','#2dd4bf','#c084fc','#fcd34d'];
 function peCol(v){{const dk=document.documentElement.getAttribute('data-theme')==='dark';if(v==null)return dk?'#475569':'#94a3b8';if(v<12)return dk?'#4ade80':'#16a34a';if(v<20)return dk?'#38bdf8':'#0284c7';if(v<30)return dk?'#facc15':'#b45309';return dk?'#f87171':'#dc2626';}}
 function themeC(t){{const dk=t==='dark';return{{grid:dk?'#1e3a5f':'#e2e8f0',ticks:dk?'#94a3b8':'#475569',leg:dk?'#94a3b8':'#475569'}}}}
-function applyChartTheme(t){{const c=themeC(t);Object.values(charts).forEach(ch=>{{if(!ch)return;['x','y'].forEach(ax=>{{const s=ch.options.scales?.[ax];if(s){{s.grid.color=c.grid;s.ticks.color=c.ticks;}}}});const l=ch.options.plugins?.legend?.labels;if(l)l.color=c.leg;ch.update('none');}});}}
+function applyChartTheme(t){{const c=themeC(t);Object.values(charts).forEach(ch=>{{if(!ch)return;Object.keys(ch.options.scales||{{}}).forEach(ax=>{{const s=ch.options.scales[ax];if(s){{s.grid.color=c.grid;s.ticks.color=c.ticks;}}}});const l=ch.options.plugins?.legend?.labels;if(l)l.color=c.leg;ch.update('none');}});}}
 function setTheme(t){{document.documentElement.setAttribute('data-theme',t);localStorage.setItem('vn-pe-pb-theme',t);const dk=t==='dark';document.getElementById('theme-icon').textContent=dk?'☀️':'🌙';document.getElementById('theme-label').textContent=dk?'{ui['light_mode']}':'{ui['dark_mode']}';applyChartTheme(t);}}
 function toggleTheme(){{setTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark');}}
 const _it=localStorage.getItem('vn-pe-pb-theme')||(window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
@@ -800,6 +872,48 @@ document.addEventListener('DOMContentLoaded',()=>{{
       }});
     }}
   }});
+  // ---- Index-scope valuation (dropdown) ----
+  if(D.indexes && D.indexes.scopes && D.indexes.scopes.length){{
+    document.getElementById('idx-card').style.display='';
+    const idxSel=document.getElementById('idx-select');
+    D.indexes.scopes.forEach(s=>{{
+      const o=document.createElement('option');
+      o.value=s.code;
+      o.textContent=s.label+' ('+s.count+')';
+      idxSel.appendChild(o);
+    }});
+    const chip=(l,v,c)=>`<div style="background:var(--card2);border:1px solid var(--border);border-radius:10px;padding:10px 14px;min-width:130px"><div style="font-size:.72rem;color:var(--muted)">${{l}}</div><div style="font-size:1.25rem;font-weight:700;color:${{c||'var(--text)'}}">${{v}}</div></div>`;
+    const renderIdx=()=>{{
+      const code=idxSel.value;
+      const s=D.indexes.scopes.find(x=>x.code===code);
+      const t=D.indexes.trend[code];
+      if(!s)return;
+      document.getElementById('idx-stats').innerHTML=
+        chip('{ui['idx_weighted']}',fmt(s.weighted_pe),'#38bdf8')+
+        chip('{ui['idx_median']}',fmt(s.median_pe))+
+        chip('{ui['idx_wpb']}',fmt(s.weighted_pb),'#34d399')+
+        chip('{ui['idx_medpb']}',fmt(s.median_pb))+
+        chip('{ui['idx_members']}',s.count);
+      document.getElementById('idx-msg').textContent='P/E p25-p75: '+fmt(s.p25_pe)+' - '+fmt(s.p75_pe)+'  ·  '+s.date;
+      if(t){{
+        if(charts.idx)charts.idx.destroy();
+        const tc=themeC(document.documentElement.getAttribute('data-theme'));
+        charts.idx=new Chart(document.getElementById('chart-index'),{{type:'line',
+          data:{{labels:t.dates,datasets:[
+            {{label:'{ui['idx_weighted']} (P/E)',data:t.wpe,yAxisID:'y',borderColor:'#38bdf8',backgroundColor:'transparent',tension:.35,pointRadius:0,borderWidth:2}},
+            {{label:'{ui['idx_wpb']} (P/B)',data:t.wpb,yAxisID:'y2',borderColor:'#34d399',backgroundColor:'transparent',tension:.35,pointRadius:0,borderWidth:2}}
+          ]}},
+          options:{{responsive:true,maintainAspectRatio:false,interaction:{{mode:'index',intersect:false}},
+            scales:{{x:{{type:'category',ticks:{{color:tc.ticks,maxRotation:45,autoSkip:true,maxTicksLimit:15}},grid:{{color:tc.grid}}}},
+              y:{{position:'left',title:{{display:true,text:'P/E',color:tc.ticks}},grid:{{color:tc.grid}},ticks:{{color:tc.ticks}}}},
+              y2:{{position:'right',title:{{display:true,text:'P/B',color:tc.ticks}},grid:{{drawOnChartArea:false}},ticks:{{color:tc.ticks}}}}}},
+            plugins:{{legend:{{labels:{{color:tc.leg}}}}}}}}}});
+      }}
+    }};
+    idxSel.addEventListener('change',renderIdx);
+    renderIdx();
+  }}
+
   applyChartTheme(_it);
 }});
 </script>
@@ -810,9 +924,12 @@ document.addEventListener('DOMContentLoaded',()=>{{
 def build():
     Path(DOCS_DIR).mkdir(parents=True, exist_ok=True)
     tl, t5y, sl, s5y, ld = load_data()
-    
+    ixh = load_index_hist()
+    if ixh is None:
+        print("NOTE: index_history.parquet not found - index dropdown omitted (run scripts/index_scope.py).")
+
     # 1) Build English version
-    payload_en = build_payload(tl, t5y, sl, s5y, ld, "en")
+    payload_en = build_payload(tl, t5y, sl, s5y, ld, "en", ixh)
     json_en = Path(DOCS_DIR) / "data_latest.json"
     with open(json_en, "w", encoding="utf-8") as f:
         json.dump(payload_en, f, ensure_ascii=False, indent=2, default=str)
@@ -824,7 +941,7 @@ def build():
     print(f"EN Dashboard built → {file_en}")
 
     # 2) Build Vietnamese version
-    payload_vi = build_payload(tl, t5y, sl, s5y, ld, "vi")
+    payload_vi = build_payload(tl, t5y, sl, s5y, ld, "vi", ixh)
     json_vi = Path(DOCS_DIR) / "data_latest_vi.json"
     with open(json_vi, "w", encoding="utf-8") as f:
         json.dump(payload_vi, f, ensure_ascii=False, indent=2, default=str)

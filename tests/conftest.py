@@ -22,6 +22,8 @@ def data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(C, "STATEMENTS_DIR", tmp_path / "statements")
     monkeypatch.setattr(C, "FUND_DERIVED_DIR", tmp_path / "fundamentals")
     monkeypatch.setattr(C, "MONITOR_DIR", tmp_path / "monitor")
+    monkeypatch.setattr(C, "INDEX_FILE", tmp_path / "index_constituents.json")
+    monkeypatch.setattr(C, "INDEX_HIST_FILE", tmp_path / "index_history.parquet")
     return tmp_path
 
 
