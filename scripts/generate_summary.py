@@ -1,3 +1,4 @@
+# scripts/generate_summary.py
 """Prints weekly fundamentals job summary to stdout → redirected to $GITHUB_STEP_SUMMARY."""
 import sys
 from pathlib import Path

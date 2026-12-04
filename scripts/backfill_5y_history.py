@@ -77,13 +77,28 @@ def main(argv: list[str] | None = None) -> int:
     if fund is None:
         log.error("Fundamentals file missing or invalid — run scripts/fetch_fundamentals.py first.")
         return 1
+    client = YuantaClient()
     tickers = sorted(t for t in fund.index.astype(str) if len(t) == 3)
     if "exchange" in fund.columns:
         # statements are stored for all three markets, but price history (and therefore the
-        # dashboard) covers SNAPSHOT_EXCHANGES only
-        ex_of = fund["exchange"].astype(str).to_dict()
-        tickers = [t for t in tickers if ex_of.get(t, "") in C.SNAPSHOT_EXCHANGES]
+        # dashboard) covers SNAPSHOT_EXCHANGES only. An empty exchange tag (older cache) must
+        # not silently drop a HOSE stock.
+        ex_of = fund["exchange"].fillna("").astype(str).to_dict()
+        tickers = [t for t in tickers if not ex_of.get(t, "") or ex_of.get(t, "") in C.SNAPSHOT_EXCHANGES]
         log.info("history universe filtered to %s: %d tickers", sorted(C.SNAPSHOT_EXCHANGES), len(tickers))
+    # Union with the live exchange list so stocks listed after the last fundamentals refresh
+    # (e.g. VPL before statements arrive) still get price history.
+    if C.EXCHANGE in C.SNAPSHOT_EXCHANGES and not args.symbols:
+        try:
+            live = {s["symbol"] for s in client.list_stocks(exchange=C.EXCHANGE) if s["type"] in C.EQUITY_SYMBOL_TYPES}
+            if live:
+                extra = sorted(live - set(tickers))
+                if extra:
+                    log.info("live %s list adds %d tickers missing from fundamentals cache: %s",
+                             C.EXCHANGE, len(extra), ", ".join(extra[:15]))
+                tickers = sorted(set(tickers) | live)
+        except YuantaAPIError as e:
+            log.warning("live universe lookup failed (%s) - using %d cached tickers", e, len(tickers))
     if args.symbols:
         want = {s.strip().upper() for s in args.symbols.split(",") if s.strip()}
         tickers = [t for t in tickers if t in want] or sorted(want)
@@ -97,8 +112,6 @@ def main(argv: list[str] | None = None) -> int:
     start = date.fromisoformat(args.start) if args.start else (now.date() - timedelta(days=int(C.BACKFILL_YEARS) * 365 + 10))
     final = session_is_final(now)
     log.info("=== Backfill | %d tickers | %s -> now | adjusted prices, flat fundamentals ===", len(tickers), start)
-
-    client = YuantaClient()
     frames, errors = [], Counter()
     empty: list[str] = []
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:

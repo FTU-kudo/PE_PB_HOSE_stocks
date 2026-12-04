@@ -98,8 +98,10 @@ def parse_stock_list(payload: Any) -> list[dict]:
         if not sym or sym in seen or not re.match(C.SAFE_NAME, sym):
             continue
         seen.add(sym)
+        # RefP is in FULL VND on the price board (e.g. AAA 6820), unlike LastMP which has been
+        # observed in thousand VND. Used only to arbitrate ~1000x stored-vs-API unit anomalies.
         out.append({"symbol": sym, "exchange": r.get("Exchange"), "type": r.get("SymbolType"),
-                    "last_mp": r.get("LastMP")})
+                    "last_mp": r.get("LastMP"), "ref_p": _num(r.get("RefP"))})
     return out
 
 

@@ -8,6 +8,7 @@ import pytest
 
 from scripts import config as C
 from scripts import daily_compute as dc
+from scripts import metrics
 from scripts.store import write_parquet_if_changed
 from scripts.yuanta_api import YuantaAPIError
 
@@ -290,3 +291,128 @@ def test_silent_death_paths_write_status(data_dir, monkeypatch):
     assert dc.main([]) == 2
     status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
     assert status.get("stage") == "session"
+
+
+def test_daily_appends_to_existing_multi_day_sector_history(data_dir, monkeypatch):
+    """Regression for 2026-12-04 runs #134-#136: stored sector_history has Timestamp dates from
+    parquet while the new session's aggregate had datetime.date; concat -> object column ->
+    sort_values crashed with 'Cannot compare Timestamp with datetime.date' AFTER writing
+    ticker_history.parquet, which then made `git pull --rebase` refuse (unstaged changes)."""
+    days = trading_days(date(2026, 11, 23), 6)
+    session = days[-1]
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), "AAA": bars(50.0), "BBB": bars(30.0)},
+                             stocks=[{"symbol": s, "exchange": "HSX", "type": "ST", "ref_p": p}
+                                     for s, p in (("AAA", 50000.0), ("BBB", 30000.0))])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+
+    prior_rows = [{"date": d, "ticker": "AAA", "close": 50000.0, "pe": 10.0, "pb": 2.0,
+                   "sector": "Ngân hàng", "industry": "Ngân hàng", "group": "Ngân hàng",
+                   "shares": 1e6, "eps_ttm": 5000.0, "bvps": 25000.0} for d in days[:-1]]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(prior_rows))
+    prior_agg = metrics.aggregate_snapshot(pd.DataFrame(prior_rows))
+    prior_agg["date"] = pd.to_datetime(prior_agg["date"])
+    write_parquet_if_changed(C.SECTOR_HIST_FILE, prior_agg)
+
+    assert dc.main([]) == 0
+    sect = pd.read_parquet(C.SECTOR_HIST_FILE)
+    assert pd.api.types.is_datetime64_any_dtype(sect["date"])
+    assert sect["date"].nunique() == len(days)                       # all old days + new session
+    vn = sect[(sect["group"] == "VN-Index") & (sect["date"] == pd.Timestamp(session))]
+    assert len(vn) == 1 and vn.iloc[0]["count"] == 2                 # exactly one VN-Index row for today
+
+
+def _healthy_filler(syms=("BBB", "CCC", "DDD", "EEE")):
+    """Extra healthy tickers so a single repair in a unit test does not trip tiny-universe
+    storm/failure gates meant for the ~412-stock HOSE universe."""
+    days = trading_days(date(2026, 11, 23), 6)
+    bars = {s: [{"date": d, "o": 30.0, "h": 30.3, "l": 29.7, "c": 30.0, "v": 100} for d in days] for s in syms}
+    stocks = [{"symbol": s, "exchange": "HSX", "type": "ST", "ref_p": 30000.0} for s in syms]
+    return bars, stocks
+
+
+def test_legacy_zero_closes_trigger_full_redownload_and_are_purged(data_dir, monkeypatch):
+    """vnstock left 0-VND closes on 133 tickers. Overlap zeros (and older zeros) must trigger a
+    full Yuanta re-download so no 0-VND close survives in ticker_history.parquet."""
+    days = trading_days(date(2026, 11, 23), 6)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fb, fs = _healthy_filler()
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), "AAA": bars(50.0), **fb},
+                             stocks=[{"symbol": "AAA", "exchange": "HSX", "type": "ST", "ref_p": 50000.0}, *fs])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": "AAA", "close": 0.0 if i in (0, 3) else 50000.0}
+            for i, d in enumerate(days[:-1])]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
+
+    assert dc.main(["--workers", "1"]) == 0
+    hist = pd.read_parquet(C.TICKER_HIST_FILE)
+    assert (hist["close"] > 0).all()
+    aaa = hist[hist["ticker"] == "AAA"]
+    assert len(aaa) == len(days) and (aaa["close"] == 50000.0).all()  # full series replaced, zeros gone
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    assert "AAA" in status["adjusted"]
+
+
+def test_vpg_internal_1000x_jump_is_repaired_by_redownload(data_dir, monkeypatch):
+    """VPG trades below 1,000 VND; vnstock stored 1,000 VND until 2026-10-27 then 990,000 VND.
+    That internal 990x jump proves STORED is corrupt, so the ~1000x overlap guard must repair it."""
+    days = trading_days(date(2026, 11, 23), 6)
+    bars = [{"date": d, "o": 1.0, "h": 1.01, "l": 0.98, "c": 1.0, "v": 100} for d in days]
+    fb, fs = _healthy_filler()
+    fake = FakeHistoryClient({"VNINDEX": [{"date": d, "o": 1600, "h": 1601, "l": 1599, "c": 1600, "v": 1} for d in days],
+                              "VPG": bars, **fb},
+                             stocks=[{"symbol": "VPG", "exchange": "HSX", "type": "ST", "ref_p": 1000.0}, *fs])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": "VPG", "close": 1000.0 if i < 2 else 990000.0}
+            for i, d in enumerate(days[:-1])]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
+
+    assert dc.main(["--workers", "1"]) == 0
+    hist = pd.read_parquet(C.TICKER_HIST_FILE)
+    vpg = hist[hist["ticker"] == "VPG"]
+    assert len(vpg) == len(days) and (vpg["close"] == 1000.0).all()  # repaired to full VND (1.0k x 1000)
+    calls = [c for c in fake.history_calls if c[0] == "VPG"]
+    assert len(calls) == 2                                           # overlap + full re-download
+
+
+def test_uniform_stored_unit_error_confirmed_by_board_refp_is_repaired(data_dir, monkeypatch):
+    """Even without an internal jump, if stored is uniformly 1000x off while fresh history matches
+    the price board's full-VND RefP, stored is the corrupt side and is re-downloaded."""
+    days = trading_days(date(2026, 11, 23), 4)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fb, fs = _healthy_filler()
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), "AAA": bars(50.0), **fb},
+                             stocks=[{"symbol": "AAA", "exchange": "HSX", "type": "ST", "ref_p": 50000.0}, *fs])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": "AAA", "close": 50000.0 * 1000.0} for d in days[:-1]]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
+
+    assert dc.main(["--workers", "1"]) == 0
+    hist = pd.read_parquet(C.TICKER_HIST_FILE)
+    aaa = hist[hist["ticker"] == "AAA"]
+    assert len(aaa) == len(days) and (aaa["close"] == 50000.0).all()
+
+
+def test_vendor_unit_flip_against_clean_stored_and_board_fails_loudly(data_dir, monkeypatch):
+    """If stored matches the board RefP and the FRESH feed is 1000x off, keep stored untouched."""
+    days = trading_days(date(2026, 11, 23), 4)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fb, fs = _healthy_filler(("CCC", "DDD", "EEE", "FFF"))
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), "AAA": bars(0.05), "BBB": bars(30.0), **fb},
+                             stocks=[{"symbol": s, "exchange": "HSX", "type": "ST", "ref_p": p}
+                                     for s, p in (("AAA", 50000.0), ("BBB", 30000.0))] + fs)
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": "AAA", "close": 50000.0} for d in days[:-1]]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
+
+    assert dc.main(["--workers", "1"]) == 0
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    assert any(f["ticker"] == "AAA" and "unit anomaly" in f["error"] for f in status["failures"])
+    hist = pd.read_parquet(C.TICKER_HIST_FILE)
+    aaa = hist[hist["ticker"] == "AAA"]
+    assert set(aaa["date"]) == {pd.Timestamp(d) for d in days[:-1]}  # stored untouched

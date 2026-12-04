@@ -87,5 +87,6 @@ def test_aggregate_snapshot_per_date():
         "shares": [100.0, 100.0], "eps_ttm": [1000.0, 1000.0], "bvps": [10000.0, 10000.0]})
     agg = metrics.aggregate_snapshot(snap)
     days = agg[agg["group"] == "VN-Index"]
-    assert list(days["date"]) == [date(2026, 11, 30), date(2026, 12, 1)]
+    assert list(days["date"]) == [pd.Timestamp(2026, 11, 30), pd.Timestamp(2026, 12, 1)]
+    assert pd.api.types.is_datetime64_any_dtype(agg["date"])   # concat-safe with parquet round-trips
     assert list(days["median_pe"]) == [10.0, 12.0]

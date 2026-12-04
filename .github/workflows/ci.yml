@@ -1,0 +1,85 @@
+# .github/workflows/ci.yml
+name: ✅ CI — tests & dashboard build
+
+# Fast offline verification on code changes: data workflows only test when they run,
+# so a regression like the 2026-12-04 Timestamp/datetime.date crash used to reach main
+# undetected until the 16:05 ICT job died.
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - 'vercel.json'
+      - '.github/workflows/**'
+  push:
+    branches: ['main']
+    paths:
+      - 'scripts/**'
+      - 'tests/**'
+      - 'requirements.txt'
+      - 'vercel.json'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests, dashboard build & config checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install -r requirements.txt pyyaml
+
+      - name: Run unit & regression tests
+        run: python -m pytest tests -q
+
+      - name: Build both dashboards from stored parquets
+        run: |
+          python scripts/build_dashboard.py
+          test -s docs/index.html && test -s docs/index-vi.html
+          grep -q '"date":' docs/data_latest.json
+
+      - name: Website must never name the data vendor
+        run: |
+          if grep -rniE 'yuanta|ysradar|vietstock' docs/*.html; then
+            echo "::error::Vendor attribution found in public dashboard HTML"
+            exit 1
+          fi
+
+      - name: Validate workflow YAML, vercel.json & file path headers
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          import yaml
+
+          for p in sorted(Path('.github/workflows').glob('*.yml')):
+              yaml.safe_load(p.read_text(encoding='utf-8'))
+              print('YAML OK:', p)
+          json.loads(Path('vercel.json').read_text(encoding='utf-8'))
+          print('JSON OK: vercel.json')
+
+          # Every hand-edited source/workflow/test file starts with a comment naming its repo path
+          # (strict JSON / generated HTML-parquet-CSV files are exempt).
+          for folder, prefix in (('scripts', '#'), ('tests', '#'), ('.github/workflows', '#')):
+              for p in sorted(Path(folder).rglob('*')):
+                  if p.suffix not in ('.py', '.yml') or p.name == '__init__.py':
+                      continue
+                  first = p.read_text(encoding='utf-8').splitlines()[0]
+                  assert first.startswith(f'{prefix} {p.as_posix()}'), f'{p}: first line is {first!r}'
+          print('First-line repo-path headers OK')
+          PY

@@ -173,21 +173,47 @@ class FundamentalsClient(YuantaClient):
                 last = e
                 continue
             if not isinstance(js, dict) or not js.get("success"):
-                raise YuantaAPIError(f"{report_type} {stock} {year}Q{q}: {str(js)[:200]}")
+                err = (js or {}).get("error") if isinstance(js, dict) else None
+                code = (err or {}).get("error_code") if isinstance(err, dict) else None
+                # 1005 = "Financial report not found": this company simply has no filing at/before
+                # this anchor (pre-listing / non-reporter). That is empty history, not an outage.
+                if str(code) in ("1005", "404"):
+                    self._fin_url = host
+                    return {}
+                last = YuantaAPIError(f"{report_type} {stock} {year}Q{q}: {str(js)[:200]}")
+                # Before a host is pinned, a JSON error on the first host may still mean the route
+                # only exists on the other host — try it once before giving up.
+                if self._fin_url is None and host != hosts[-1]:
+                    log.warning("statement host %s returned success=false - trying the next host", host)
+                    continue
+                raise last
             self._fin_url = host
             return js.get("response") or {}
-        raise last
+        raise last if last is not None else YuantaAPIError(f"no statement host configured for {stock}")
 
 
 def walk_back(client, stock: str, report_type: str, anchor: tuple[int, int],
               floor_year: int | None = None, max_batches: int | None = None) -> list[dict]:
-    """Fetch 5-quarter windows, each anchored one quarter before the oldest period already seen."""
+    """Fetch 5-quarter windows, each anchored one quarter before the oldest period already seen.
+
+    A vendor SQL error on ONE old quarter (observed: error_code 5001 pyodbc.IntegrityError on
+    2021Q3 / 2022Q4 for ~20 tickers) must not throw away the newer quarters already fetched:
+    stop walking back and keep them. Only a failure on the FIRST batch fails the report.
+    """
     floor_year = C.FUND_FLOOR_YEAR if floor_year is None else floor_year
     max_batches = C.FUND_MAX_BATCHES if max_batches is None else max_batches
     out, seen, prev = [], set(), None
     y, q = anchor
     for _ in range(max_batches):
-        rows = parse_report(client.report(stock, report_type, y, q), report_type)
+        try:
+            resp = client.report(stock, report_type, y, q)
+        except YuantaAPIError as e:
+            if out:
+                log.warning("%s %s %dQ%d: vendor error on older batch (%s) - keeping %d newer rows",
+                            stock, report_type, y, q, str(e)[:160], len(out))
+                break
+            raise
+        rows = parse_report(resp, report_type)
         periods = sorted({(r["year"], r["term"]) for r in rows})
         if not periods or periods == prev:
             break

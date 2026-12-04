@@ -165,8 +165,18 @@ writer). The first mismatching tickers' overlap ratios are committed to
 `data/monitor/daily_status.json` (`adjusted_samples`), so any restatement is diagnosable
 from the repo without reading logs: `min=0` means only some overlap dates moved (a split
 or bonus-share date inside the window), a constant shift means a re-adjusted series, and
-a ~1000x ratio is a unit/precision anomaly — that ticker fails loudly and its stored rows
-are kept rather than re-downloaded into a corrupted regime.
+`stored_nonpositive=N` marks legacy 0-VND placeholders from the pre-migration vnstock store.
+Legacy non-positive rows and provably corrupt stored series (an internal >20x overnight jump
+such as VPG's `1,000 → 990,000` unit flip, or a stored close that contradicts the price board's
+full-VND `RefP` while the fresh history matches it) are automatically repaired by one full
+re-download. A ~1000x mismatch is refused only when the stored series is clean and agrees with
+`RefP` — i.e. the *fresh* feed flipped units — so good history is never overwritten by a bad feed.
+
+**Statement vendor errors:** `error_code 1005` ("Financial report not found") is empty history,
+not a failure. When an older 5-quarter window fails with a vendor SQL error (`error_code 5001`,
+`pyodbc.IntegrityError` on 2021Q3/2022Q4 for ~20 tickers), `walk_back` keeps all newer quarters
+already downloaded instead of failing the whole stock. Partial fundamentals/backfill runs still
+commit every file that succeeded before marking the workflow run red.
 
 **Financial-sector statements:** banks, securities and insurance companies build their
 KQKD/CDKT differently from non-financial firms — banks use the Circular-49 balance sheet
@@ -230,10 +240,19 @@ The data endpoints are public: **no API key, no GitHub secrets, no `.env` file.*
 If a data-vendor API-key secret from the previous setup still exists under *Settings →
 Secrets and variables → Actions*, it can be deleted.
 
-### 3 — Enable GitHub Pages
+### 3 — Publish the dashboard (GitHub Pages and/or Vercel)
 
+**Option A — GitHub Pages (built in):**
 **Settings → Pages → Source: GitHub Actions**
 *(We use a custom workflow `.github/workflows/deploy_pages.yml` with a 30-minute timeout instead of the default branch deploy).*
+
+**Option B — Vercel (same static `docs/` site, zero code changes):**
+1. Vercel → **Add New → Project** → import `FTU-kudo/PE_PB_HOSE_stocks`.
+2. Leave **Root Directory** at the repository root (do **not** set it to `frontend` — this repo has no Next.js app). The committed `vercel.json` already sets a no-op build and `outputDirectory: "docs"`.
+3. Framework Preset: **Other**. Leave Build Command / Output Directory / Install Command on *Override off* so `vercel.json` is used. No environment variables are needed.
+4. Click **Deploy**. Every push to `main` that updates `docs/` (each daily P/E & P/B run and every history rebuild) automatically redeploys.
+   *(Alternative without `vercel.json`: set Root Directory = `docs`, Framework = Other, Build Command empty.)*
+   *(Note: `vercel.json` is strict JSON, so it is the one file that cannot carry a `// path` comment on line 1.)*
 
 ### 4 — First manual run (in order)
 
@@ -275,9 +294,10 @@ python scripts/backfill_5y_history.py --start 2024-01-01 # narrower window
 python scripts/recompute_point_in_time_history.py        # strict no-look-ahead restatement
 ```
 
-Each job writes a status file to `data/monitor/` (`daily_status.json`,
-`fundamentals_status.json`, `backfill_status.json`, `point_in_time_status.json`) which is
-committed by the workflow for observability.
+Each job writes a status file to `data/monitor/` (`probe_status.json`, `daily_status.json`,
+`fundamentals_status.json`, `index_status.json`, `backfill_status.json`, `point_in_time_status.json`)
+which is committed by the workflow — even when a probe or collector step fails — so every run is
+diagnosable from the repo and the job summary alone.
 
 ---
 

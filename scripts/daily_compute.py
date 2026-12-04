@@ -135,8 +135,43 @@ def bars_to_close_frame(bars: list[dict]) -> pd.DataFrame:
     return df
 
 
+def stored_series_is_corrupt(stored: pd.DataFrame, new: pd.DataFrame, board_ref_vnd: float | None = None) -> str | None:
+    """Return why the STORED series (not the fresh fetch) is broken, else None.
+
+    Legacy vnstock rows in ticker_history.parquet contain 0-VND placeholders (133 tickers) and,
+    for VPG, a 1000x unit flip (1,000 -> 990,000 VND on 2026-10-28). Refusing to re-download
+    those kept them corrupt forever. Stored data is provably corrupt when ANY of these holds:
+      * it contains non-positive closes (no real trade has close <= 0);
+      * the price board's full-VND RefP agrees with the fresh history but not with stored;
+      * stored itself jumps >20x (or <1/20x) between consecutive sessions (VPG: 990x overnight).
+    Only when none of these holds is a ~1000x mismatch treated as a vendor-side unit flip.
+    """
+    closes = pd.to_numeric(stored["close"], errors="coerce")
+    if bool((closes <= 0).any()):
+        return f"stored has {int((closes <= 0).sum())} non-positive closes"
+    pos = closes.dropna()
+    if not len(pos):
+        return "stored has no positive closes"
+    if board_ref_vnd and board_ref_vnd > 0 and len(new):
+        fresh_last = float(pd.to_numeric(new["close"], errors="coerce").dropna().iloc[-1])
+        stored_last = float(pos.iloc[-1])
+        if (0.5 * board_ref_vnd <= fresh_last <= 2.0 * board_ref_vnd
+                and not (0.2 * board_ref_vnd <= stored_last <= 5.0 * board_ref_vnd)):
+            return (f"stored last {stored_last:.0f} VND disagrees with board RefP {board_ref_vnd:.0f} VND "
+                    f"while fresh history matches ({fresh_last:.0f} VND)")
+    tail = pos.iloc[-60:]
+    prev = tail.shift(1)
+    gap = (tail.index - tail.index.to_series().shift(1)).dt.days
+    ratio = (tail / prev).where(gap <= 7).dropna()
+    if len(ratio) and bool(((ratio > 20) | (ratio < 0.05)).any()):
+        worst = float(ratio.iloc[np.log(ratio).abs().argmax()])
+        return f"stored has an internal {worst:.4g}x overnight jump (legacy unit mix)"
+    return None
+
+
 def sync_symbol(client: YuantaClient, ticker: str, stored: pd.DataFrame | None, now, session: date,
-                final: bool, full_start: date, storm: dict | None = None) -> SyncResult:
+                final: bool, full_start: date, storm: dict | None = None,
+                board_ref_vnd: float | None = None) -> SyncResult:
     """Incremental history sync for one stock (port of the sibling collector's sync rules)."""
     try:
         have = stored is not None and not stored.empty
@@ -158,24 +193,33 @@ def sync_symbol(client: YuantaClient, ticker: str, stored: pd.DataFrame | None, 
         note = None
         adjusted = False
         if have:
+            nonpos = int((pd.to_numeric(stored["close"], errors="coerce") <= 0).sum())
             common = stored.index.intersection(new.index)
-            if len(common):
-                rel = (stored.loc[common, "close"] / new.loc[common, "close"] - 1).abs()
-                adjusted = bool((rel > C.ADJUSTMENT_TOL).any())
-                if adjusted:
-                    med = float(rel.median())
-                    note = f"rel med={med:.4g} min={float(rel.min()):.4g} max={float(rel.max()):.4g}"
-                    if med > 100:
-                        # ratio ~1000x (stored full VND vs a unit change at the vendor): a unit or
-                        # precision anomaly, NOT a price adjustment - re-downloading would corrupt
-                        # the series, so fail loudly instead and leave the stored rows alone.
-                        log.error("%s: overlap ratio ~%.0fx (median |rel| %.0f) - unit/precision anomaly, not re-downloading",
+            pos_common = common[pd.to_numeric(stored.loc[common, "close"], errors="coerce") > 0]
+            rel = (stored.loc[pos_common, "close"] / new.loc[pos_common, "close"] - 1).abs() if len(pos_common) else pd.Series(dtype=float)
+            adjusted = nonpos > 0 or bool((rel > C.ADJUSTMENT_TOL).any())
+            if adjusted:
+                med = float(rel.median()) if len(rel) else float("nan")
+                note = (f"rel med={med:.4g} min={float(rel.min()):.4g} max={float(rel.max()):.4g}"
+                        if len(rel) else "no positive overlap")
+                if nonpos:
+                    note = f"stored_nonpositive={nonpos}; {note}"
+                if storm is not None and storm.get("capped"):
+                    return SyncResult(ticker, "failed",
+                                      error="needs_backfill: inline re-download capped during adjustment storm",
+                                      note=note)
+                if med > 100:
+                    corrupt = stored_series_is_corrupt(stored, new, board_ref_vnd)
+                    if corrupt:
+                        note = f"{note}; repairing corrupt stored series ({corrupt})"
+                        log.warning("%s: ~%.0fx overlap mismatch is corrupt stored data (%s) - re-downloading",
+                                    ticker, med + 1.0, corrupt)
+                    else:
+                        # Fresh history disagrees with BOTH a clean stored series and the price board:
+                        # a vendor-side unit flip. Fail loudly instead of overwriting good history.
+                        log.error("%s: overlap ratio ~%.0fx (median |rel| %.0f) - vendor unit/precision anomaly, not re-downloading",
                                   ticker, med + 1.0, med)
                         return SyncResult(ticker, "failed", error=f"unit anomaly: median |rel| {med:.0f}", note=note)
-                    if storm is not None and storm.get("capped"):
-                        return SyncResult(ticker, "failed",
-                                          error="needs_backfill: inline re-download capped during adjustment storm",
-                                          note=note)
         if adjusted:
             log.warning("%s: overlap mismatch -> full re-download from %s (price adjustment) [%s]",
                         ticker, full_start, note)
@@ -270,11 +314,14 @@ def _main(argv: list[str] | None = None) -> int:
         _write_status({"updated_at": utc_now_iso(), "session": None, "stage": "fundamentals",
                        "error": "fundamentals parquet missing or missing eps_ttm/bvps columns"})
         return 1
+    board_ref: dict[str, float] = {}
     try:
         stocks = client.list_stocks(exchange=C.EXCHANGE)
         universe = sorted({s["symbol"] for s in stocks if s["type"] in C.EQUITY_SYMBOL_TYPES})
         if not universe:
             raise YuantaAPIError("empty exchange list")
+        board_ref = {s["symbol"]: float(s["ref_p"]) for s in stocks
+                     if s.get("ref_p") is not None and float(s["ref_p"]) > 0}
     except YuantaAPIError as e:
         universe = sorted(hist["ticker"].astype(str).unique().tolist()) if len(hist) else []
         log.warning("Universe list failed (%s) — falling back to the %d stored tickers", e, len(universe))
@@ -297,7 +344,8 @@ def _main(argv: list[str] | None = None) -> int:
     results: list[SyncResult] = []
     storm = {"adjusted": 0, "failed": 0, "done": 0, "capped": False}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        fut_ticker = {ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start, storm): t
+        fut_ticker = {ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start, storm,
+                                board_ref.get(t)): t
                       for t in universe}
         for i, f in enumerate(as_completed(fut_ticker), 1):
             ticker = fut_ticker[f]
@@ -339,6 +387,8 @@ def _main(argv: list[str] | None = None) -> int:
     log.info("history sync: %s | adjusted: %d | %.0fs", dict(counts), len(adjusted), time.time() - t0)
 
     # 4) merge new rows into the history (enriched with the flat fundamentals) -------
+    # Non-positive legacy placeholders (delisted stocks never re-downloaded) must never reach aggregations.
+    hist = hist[pd.to_numeric(hist["close"], errors="coerce") > 0].copy() if len(hist) else hist
     frames = []
     for r in results:
         if r.rows is not None and len(r.rows):
@@ -377,24 +427,29 @@ def _main(argv: list[str] | None = None) -> int:
              sector_agg[sector_agg["group"] != "VN-Index"].nlargest(10, "count")[
                  ["group", "count", "valid_pe", "median_pe", "median_pb"]].to_string(index=False))
 
-    # 6) persist ----------------------------------------------------------------------
-    write_parquet_if_changed(C.TICKER_HIST_FILE, hist)
-
+    # 6) compute every output frame BEFORE touching disk (an in-memory error leaves no dirty parquet) --
+    sector_agg = sector_agg.copy()
+    sector_agg["date"] = pd.to_datetime(sector_agg["date"])
     sect_path = C.SECTOR_HIST_FILE
     if Path(sect_path).exists():
         sect = pd.read_parquet(sect_path)
         sect["date"] = pd.to_datetime(sect["date"])
-        sect = sect[sect["date"].dt.date != session]
+        sect = sect[sect["date"].dt.normalize() != pd.Timestamp(session)]
         combined = pd.concat([sect, sector_agg], ignore_index=True)
     else:
         combined = sector_agg
-    combined = combined.drop_duplicates(subset=["date", "group"], keep="last")
-    combined = combined.sort_values(["date", "group"]).reset_index(drop=True)
+    # Normalise dtypes before dedup/sort: mixing Timestamps with datetime.date in an object
+    # column crashes sort_values with "Cannot compare Timestamp with datetime.date".
+    combined["date"] = pd.to_datetime(combined["date"])
     for col in metrics.SECTOR_AGG_COLS:
         if col not in combined.columns:
             combined[col] = np.nan
-    combined["date"] = pd.to_datetime(combined["date"])
-    write_parquet_if_changed(sect_path, combined[metrics.SECTOR_AGG_COLS])
+    combined = combined[metrics.SECTOR_AGG_COLS]
+    combined = combined.drop_duplicates(subset=["date", "group"], keep="last")
+    combined = combined.sort_values(["date", "group"]).reset_index(drop=True)
+
+    write_parquet_if_changed(C.TICKER_HIST_FILE, hist)
+    write_parquet_if_changed(sect_path, combined)
 
     csv_path = C.DAILY_DIR / f"pe_pb_{session.isoformat()}.csv"
     snap.to_csv(csv_path, index=False, sep=";")
