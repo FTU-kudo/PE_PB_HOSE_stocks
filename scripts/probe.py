@@ -2,11 +2,18 @@
 """Connectivity probe: exercises every endpoint the pipeline uses and prints what happened.
 
 Run it first when a workflow fails — its output goes straight into the job log:
-    python -m scripts.probe
-Exit code: 0 all endpoints OK | 1 at least one failed.
+    python -m scripts.probe          # all endpoints fatal (fundamentals / backfill jobs)
+    python -m scripts.probe --core   # only price/universe endpoints fatal (daily job)
+
+--core matters because the daily P/E-P/B job never calls the statement API: it reads
+fundamentals from data/fundamentals.parquet. A ysradarapi outage must not stop the
+daily publish, so in --core mode a statement failure is printed as WARNING and does
+not affect the exit code.
+Exit code: 0 all required endpoints OK | 1 at least one required endpoint failed.
 """
 from __future__ import annotations
 
+import argparse
 import logging
 import sys
 from datetime import date, timedelta
@@ -17,7 +24,12 @@ from scripts.field_map import pick
 from scripts.yuanta_api import YuantaClient, history_end_epoch, now_vn
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m scripts.probe")
+    ap.add_argument("--core", action="store_true",
+                    help="make only the price/universe endpoints fatal; a statement-API "
+                         "failure becomes a WARNING (the daily job never calls it)")
+    args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s", stream=sys.stdout)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -58,8 +70,11 @@ def main() -> int:
                 if v is None:
                     print(f"     WARNING {f} not matched — check scripts/field_map.py against data/monitor/field_samples")
     except Exception as e:  # noqa: BLE001 - diagnostic tool
-        ok = False
-        print(f"FAIL report VCB {y}Q{q}: {e}")
+        if args.core:
+            print(f"WARNING report VCB {y}Q{q} unreachable — statement API not needed by this job: {e}")
+        else:
+            ok = False
+            print(f"FAIL report VCB {y}Q{q}: {e}")
     return 0 if ok else 1
 
 

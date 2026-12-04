@@ -46,7 +46,9 @@ jobs:
         run: python -m pytest tests -q
 
       - name: Probe data source
-        run: python -m scripts.probe
+        # --core: the daily job reads fundamentals from the cached parquet and never calls
+        # the statement API, so a ysradarapi outage must not block the daily publish.
+        run: python -m scripts.probe --core
 
       - name: Ensure fundamentals cache exists
         run: |
