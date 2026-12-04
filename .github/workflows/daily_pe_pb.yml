@@ -100,11 +100,14 @@ jobs:
           else
             SESSION=$(python -c "import json; print(json.load(open('data/monitor/daily_status.json')).get('session', 'unknown'))" 2>/dev/null || echo unknown)
             git commit -m "${MSG} ${SESSION}"
+            PUSHED=0
             for i in 1 2 3; do
-              git pull --rebase origin main && git push origin main && break
+              if git pull --rebase origin main && git push origin main; then PUSHED=1; break; fi
               echo "Push attempt $i failed. Waiting 10s..."
               sleep 10
             done
+            # A silent push failure would hide the diagnostics commit from everyone.
+            [ "$PUSHED" = "1" ] || { echo "::error::data commit created but not pushed after 3 attempts"; exit 1; }
           fi
 
       - name: Write job summary
