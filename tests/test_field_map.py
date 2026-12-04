@@ -57,3 +57,63 @@ def test_minority_and_totals_for_derivation():
     assert pick(rows, "minority_interest")[0] == 200.0
     assert pick(rows, "total_assets")[0] == 1e6
     assert pick(rows, "total_liabilities")[0] == 9e5
+
+
+# ---- real vendor labels, one per financial layout ------------------------------------
+# Extracted verbatim from the statements the sibling tracker stores (2026-12-04). The
+# sectors build their FS differently: banks follow the Circular-49 balance sheet
+# ("Vốn và các quỹ / Capital and Reserves" instead of a "Vốn chủ sở hữu" line), securities
+# post the share count as "Cổ phiếu phổ thông / Common stock", insurers truncate the
+# parent-company label mid-word. Vendor typos ("atttributable", "parents company",
+# "parent compan") are part of the contract and must keep matching.
+
+VCB_ROWS = [  # Vietnam Joint Stock Bank for Commerce - State Capital Investment, Q3 2026
+    _row("KQKD", "Lợi nhuận sau thuế", 9041121.0, 4378, en="Net profit after tax"),
+    _row("KQKD", "XLợi nhuận sau thuế của cổ đông của Ngân hàng mẹ (XIII-XIV)", 9033302.0, 4380,
+         en="XNet profit atttributable to the equity holders of the Bank"),
+    _row("CDKT", "Vốn và các quỹ", 253761146.0, 4325, en="Capital and Reserves"),
+    _row("CDKT", "Vốn điều lệ", 83556751.0, 4337, en="Charter capital"),
+    _row("CDKT", "Lợi ích cổ đông không kiểm soát", 92442.0, 5699, en="Minority's interest"),
+    _row("CDKT", "TỔNG CỘNG TÀI SẢN", 2682408935.0, 4375, en="TOTAL ASSETS"),
+    _row("CDKT", "TỔNG NỢ PHẢI TRẢ", 2428647789.0, 4304, en="TOTAL LIABILITIES"),
+]
+SSI_ROWS = [  # Ho Chi Minh City Securities Corporation, Q3 2026
+    _row("KQKD", "LỢI NHUẬN KẾ TOÁN SAU THUẾ TNDN (90-100)", 1124990.9, 4585, en="Net profit after tax"),
+    _row("KQKD", "Lợi nhuận sau thuế phân bổ cho chủ sở hữu", 1124923.5, 4587,
+         en="Profit after tax for shareholders of the parents company"),
+    _row("CDKT", "Vốn chủ sở hữu", 39352489.8, 4478, en="Owner's equity"),
+    _row("CDKT", "Cổ phiếu phổ thông", 30032938.0, 5424, en="Common stock"),
+    _row("CDKT", "Lợi ích cổ đông không nắm quyền kiểm soát", 230696.0, 4482, en="Minority interest"),
+]
+BVH_ROWS = [  # Tập đoàn Bảo hiểm Việt Nam, Q3 2026
+    _row("KQKD", "Lợi nhuận sau thuế thu nhập doanh nghiệp", 834835.5, 3200, en="Profit after tax"),
+    _row("KQKD", "Lợi nhuận sau thuế của cổ đông của Công ty mẹ", 824311.2, 3202,
+         en="Profit after tax for shareholders of the parent compan"),
+    _row("CDKT", "Vốn chủ sở hữu", 27313151.9, 3097, en="Owner's equity"),
+    _row("CDKT", "Vốn góp của chủ sở hữu", 7423227.6, 3161, en="Capital from owners"),
+]
+
+
+def test_bank_layout_circular49_parent_and_capital_and_reserves():
+    v, src = pick(VCB_ROWS, "net_income_parent")
+    assert v == 9033302.0 and "Bank" in src          # vendor typo "atttributable" still matches
+    assert pick(VCB_ROWS, "net_income_total")[0] == 9041121.0
+    assert pick(VCB_ROWS, "equity_total")[0] == 253761146.0   # no "Vốn chủ sở hữu" line exists
+    assert pick(VCB_ROWS, "charter_capital")[0] == 83556751.0
+    assert pick(VCB_ROWS, "minority_interest")[0] == 92442.0
+    assert pick(VCB_ROWS, "total_assets")[0] == 2682408935.0
+    assert pick(VCB_ROWS, "total_liabilities")[0] == 2428647789.0
+
+
+def test_securities_layout_parent_typo_and_common_stock():
+    assert pick(SSI_ROWS, "net_income_parent")[0] == 1124923.5   # "parents company" typo
+    assert pick(SSI_ROWS, "charter_capital")[0] == 30032938.0    # share count posted as Common stock
+    assert pick(SSI_ROWS, "equity_total")[0] == 39352489.8
+    assert pick(SSI_ROWS, "minority_interest")[0] == 230696.0
+
+
+def test_insurance_layout_truncated_label_and_vi_fallback():
+    assert pick(BVH_ROWS, "net_income_parent")[0] == 824311.2    # EN label truncated at "compan"
+    # EN "Capital from owners" matches nothing -> Vietnamese fallback must win
+    v, src = pick(BVH_ROWS, "charter_capital")
+    assert v == 7423227.6 and src.startswith("[VI fallback]")

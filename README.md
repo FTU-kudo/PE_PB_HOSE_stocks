@@ -154,6 +154,17 @@ deliberately absent: no price history is stored for their members, so any valuat
 would be fabricated — breadth (MA / RSI / composite) for all 25 indexes including those
 lives in the sibling market-breadth tracker. A scope refresh that fails keeps the previous
 membership, and the dashboard dropdown simply disappears until the first successful run.
+
+**Financial-sector statements:** banks, securities and insurance companies build their
+KQKD/CDKT differently from non-financial firms — banks use the Circular-49 balance sheet
+("Vốn và các quỹ / Capital and Reserves" instead of a "Vốn chủ sở hữu" line), securities
+post the share count as "Cổ phiếu phổ thông / Common stock", insurers truncate the
+parent-company label mid-word. One field map serves all layouts (English labels first,
+Vietnamese fallback; vendor typos are part of the matching contract) and
+`tests/test_field_map.py` pins the exact vendor labels per layout. The whole derivation
+chain was cross-checked quarter-by-quarter against the sibling tracker's stored
+statements for 13 tickers spanning all four layouts (VCB·TCB·ACB·VPB·MBB · SSI·VCI·MBS ·
+BVH · HPG·VIC·FPT·VNM): bit-identical.
 | Daily close price | `GET {BASE}/v2/tradingview/history` (thousand VND, vendor-adjusted) | Daily | `daily_compute.py` |
 
 Prices are returned in **thousand VND** and are dividend/bonus-share adjusted by the vendor.
