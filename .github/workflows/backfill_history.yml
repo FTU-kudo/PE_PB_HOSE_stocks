@@ -64,6 +64,14 @@ jobs:
       - name: Point-in-time ratios from stored statements
         run: python scripts/recompute_point_in_time_history.py
 
+      - name: Update index-scope valuations
+        run: |
+          # Recompute index_history.parquet from the point-in-time ticker history too, so the
+          # Index Valuation dropdown matches sector_history instead of keeping flat-filing ratios.
+          if ! python scripts/index_scope.py; then
+            echo "::warning::index_scope.py failed - index_history.parquet keeps its previous state"
+          fi
+
       - name: Build GitHub Pages dashboard
         run: python scripts/build_dashboard.py
 

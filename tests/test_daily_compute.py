@@ -416,3 +416,57 @@ def test_vendor_unit_flip_against_clean_stored_and_board_fails_loudly(data_dir, 
     hist = pd.read_parquet(C.TICKER_HIST_FILE)
     aaa = hist[hist["ticker"] == "AAA"]
     assert set(aaa["date"]) == {pd.Timestamp(d) for d in days[:-1]}  # stored untouched
+
+
+def test_fundamentals_refresh_recomputes_same_session_ratios_without_new_prices(data_dir, monkeypatch):
+    """Weekend / post-filing case: prices are already stored through the latest session, then
+    Fundamentals Refresh writes new EPS/BVPS. Both a plain run (fingerprint changed) and --force
+    must recompute the session's P/E & P/B from the new fundamentals instead of keeping stale ratios."""
+    days = trading_days(date(2026, 11, 23), 6)
+    session = days[-1]
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    fb, fs = _healthy_filler()
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), "AAA": bars(50.0), **fb},
+                             stocks=[{"symbol": "AAA", "exchange": "HSX", "type": "ST", "ref_p": 50000.0}, *fs])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    fund_path = data_dir / "fundamentals.parquet"
+    _fund_parquet(fund_path)
+
+    assert dc.main(["--workers", "1"]) == 0
+    hist = pd.read_parquet(C.TICKER_HIST_FILE).set_index(["ticker", "date"])
+    assert hist.loc[("AAA", pd.Timestamp(session)), "pe"] == 10.0      # 50,000 / 5,000
+
+    # New filing halves EPS and doubles BVPS; close prices do not change at all.
+    df = pd.read_parquet(fund_path)
+    df.loc[df["ticker"] == "AAA", "eps_ttm"] = 2500.0
+    df.loc[df["ticker"] == "AAA", "bvps"] = 50000.0
+    df["fetched_date"] = "2026-12-05"
+    write_parquet_if_changed(fund_path, df)
+
+    assert dc.main(["--workers", "1"]) == 0                            # no --force needed
+    hist = pd.read_parquet(C.TICKER_HIST_FILE).set_index(["ticker", "date"])
+    assert hist.loc[("AAA", pd.Timestamp(session)), "pe"] == 20.0      # 50,000 / 2,500
+    assert hist.loc[("AAA", pd.Timestamp(session)), "pb"] == 1.0       # 50,000 / 50,000
+    assert hist.loc[("AAA", pd.Timestamp(session)), "eps_ttm"] == 2500.0
+    # Earlier days keep their stored basis (never clobber point-in-time history with flat filings).
+    assert hist.loc[("AAA", pd.Timestamp(days[-2])), "pe"] == 10.0
+
+    sect = pd.read_parquet(C.SECTOR_HIST_FILE)
+    bank = sect[(sect["group"] == "Ngân hàng") & (sect["date"] == pd.Timestamp(session))]
+    assert len(bank) == 1 and bank.iloc[0]["median_pe"] == 20.0 and bank.iloc[0]["median_pb"] == 1.0
+
+    # Third run with no changes at all: early exit, files untouched.
+    before = (data_dir / "ticker_history.parquet").read_bytes()
+    assert dc.main([]) == 0
+    assert (data_dir / "ticker_history.parquet").read_bytes() == before
+
+    # Upgrade path: a daily_status.json without fundamentals_sha256 has never been reconciled.
+    status_path = C.MONITOR_DIR / "daily_status.json"
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    status.pop("fundamentals_sha256", None)
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    df.loc[df["ticker"] == "AAA", "eps_ttm"] = 10000.0
+    write_parquet_if_changed(fund_path, df)
+    assert dc.main(["--workers", "1"]) == 0
+    hist = pd.read_parquet(C.TICKER_HIST_FILE).set_index(["ticker", "date"])
+    assert hist.loc[("AAA", pd.Timestamp(session)), "pe"] == 5.0       # 50,000 / 10,000

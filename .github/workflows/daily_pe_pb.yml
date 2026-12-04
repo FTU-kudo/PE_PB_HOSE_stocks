@@ -63,8 +63,14 @@ jobs:
           FORCE=""
           if [ "${{ inputs.force_run }}" = "true" ]; then FORCE="--force"; fi
           python scripts/daily_compute.py $FORCE
+          if [ -n "$(git status --porcelain -- data/ticker_history.parquet data/sector_history.parquet)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Update index-scope valuations
+        if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
         run: |
           # Membership comes from the API per scope; failures keep stored members.
           # Non-fatal on purpose: a stale index lens must not red the core snapshot.
@@ -74,6 +80,7 @@ jobs:
           fi
 
       - name: Build GitHub Pages dashboard
+        if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
         run: python scripts/build_dashboard.py
 
       - name: Commit and push data + dashboard
@@ -86,7 +93,10 @@ jobs:
           git config --local user.name  "github-actions[bot]"
           OUT="${{ steps.compute.outcome }}"
           if [ "$OUT" = "success" ]; then
-            git add data/ docs/
+            git add data/
+            if [ "${{ steps.compute.outputs.changed }}" = "true" ] || [ "${{ inputs.force_run }}" = "true" ]; then
+              git add docs/
+            fi
             MSG="📊 P/E P/B daily update"
           else
             git add data/monitor/ 2>/dev/null || true
