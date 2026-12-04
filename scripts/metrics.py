@@ -68,12 +68,14 @@ def attach_fundamentals(rows: pd.DataFrame, fund: pd.DataFrame) -> pd.DataFrame:
     out["pb"] = np.where(bvps > 0, close / bvps, np.nan)
 
     if "published" in fund.columns:                      # stop feeding ratios from ancient filings
-        pub = pd.to_datetime(fund["published"], errors="coerce").reindex(out["ticker"].to_numpy())
-        pub = pub.reset_index(drop=True)
-        age = (pd.to_datetime(out["date"]) - pub).dt.days
-        stale = age > C.MAX_FILING_AGE_DAYS              # NaN age (unknown filing date) -> False
-        out.loc[stale.fillna(False), "pe"] = np.nan
-        out.loc[stale.fillna(False), "pb"] = np.nan
+        # Positional numpy math: subtracting two Series with different indexes (e.g. a filtered
+        # ticker frame vs reset_index) silently aligns on labels and blanks the wrong rows.
+        pub_vals = pd.to_datetime(fund["published"], errors="coerce").reindex(out["ticker"].to_numpy()).to_numpy()
+        date_vals = pd.to_datetime(out["date"]).to_numpy()
+        age = (date_vals - pub_vals) / np.timedelta64(1, "D")
+        stale = np.where(np.isnan(age), False, age > C.MAX_FILING_AGE_DAYS)   # unknown filing date -> False
+        out.loc[stale, "pe"] = np.nan
+        out.loc[stale, "pb"] = np.nan
 
     out = apply_guardrails(out)
     for col in ("date", "ticker", "close", "pe", "pb", "sector", "industry", "group", "shares", "eps_ttm", "bvps"):
@@ -130,7 +132,10 @@ def aggregate_snapshot(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame(columns=SECTOR_AGG_COLS)
     d = df.copy()
-    d["date"] = pd.to_datetime(d["date"]).dt.date
+    # Keep datetime64 (midnight Timestamps), NOT .dt.date: parquet round-trips return Timestamps,
+    # and concatenating Timestamp rows with datetime.date rows yields an object column whose
+    # sort_values() raises "TypeError: Cannot compare Timestamp with datetime.date" (2026-12-04 crash).
+    d["date"] = pd.to_datetime(d["date"]).dt.normalize()
     rows = []
     for dt, dt_df in d.groupby("date", sort=True):
         rows.append(_agg_row("VN-Index", dt_df, dt))
