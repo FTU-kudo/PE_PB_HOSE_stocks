@@ -78,6 +78,12 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Fundamentals file missing or invalid — run scripts/fetch_fundamentals.py first.")
         return 1
     tickers = sorted(t for t in fund.index.astype(str) if len(t) == 3)
+    if "exchange" in fund.columns:
+        # statements are stored for all three markets, but price history (and therefore the
+        # dashboard) covers SNAPSHOT_EXCHANGES only
+        ex_of = fund["exchange"].astype(str).to_dict()
+        tickers = [t for t in tickers if ex_of.get(t, "") in C.SNAPSHOT_EXCHANGES]
+        log.info("history universe filtered to %s: %d tickers", sorted(C.SNAPSHOT_EXCHANGES), len(tickers))
     if args.symbols:
         want = {s.strip().upper() for s in args.symbols.split(",") if s.strip()}
         tickers = [t for t in tickers if t in want] or sorted(want)

@@ -198,3 +198,17 @@ def test_vingroup_group_override_in_parquet(data_dir, monkeypatch):
     assert main(["--rebuild-only"]) == 0
     df = pd.read_parquet(data_dir / "fundamentals.parquet")
     assert df.iloc[0]["group"] == C.VINGROUP_GROUP
+
+
+def test_universe_spans_all_exchanges_and_stamps_exchange(data_dir, monkeypatch):
+    import scripts.fetch_fundamentals as ff
+    monkeypatch.setattr(ff, "FundamentalsClient", lambda: FakeStatementClient())
+    assert ff.main(["--workers", "1"]) == 0
+    by = pd.read_parquet(data_dir / "fundamentals.parquet").set_index("ticker")["exchange"].to_dict()
+    assert by["AAA"] == "HSX" and by["BBB"] == "HSX" and by["CCC"] == "HNX" and by["DDD"] == "UPCOM"
+    st = read_json(data_dir / "monitor" / "fundamentals_status.json")
+    assert st["universe_per_exchange"] == {"HSX": 2, "HNX": 1, "UPCOM": 1}
+    # a single-exchange run must not lose the exchange stamps stored by earlier runs
+    assert ff.main(["--workers", "1", "--exchanges", "HNX"]) == 0
+    by = pd.read_parquet(data_dir / "fundamentals.parquet").set_index("ticker")["exchange"].to_dict()
+    assert by["CCC"] == "HNX" and by["AAA"] == "HSX"
