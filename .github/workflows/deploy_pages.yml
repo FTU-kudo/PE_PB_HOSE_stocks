@@ -22,6 +22,7 @@ permissions:
   contents: read
   pages: write
   id-token: write
+  actions: read   # for the artifact-visibility poll before deploy-pages
 
 concurrency:
   group: "pages"
@@ -87,6 +88,26 @@ jobs:
         uses: actions/upload-pages-artifact@v4
         with:
           path: './docs' # Deploy thư mục docs
+
+      - name: Wait for the artifact to be visible to the deploy API
+        # deploy-pages@v4 looks the artifact up seconds after upload and can
+        # intermittently get a 404 ("No artifacts named github-pages") while
+        # the metadata replica catches up; run 47278337068 hit exactly that.
+        # Poll until the artifact is listed (or 60 s elapse) instead of sleeping blind.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 12); do
+            body=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts")
+            if echo "$body" | grep -q '"name": *"github-pages"'; then
+              echo "artifact github-pages visible after $((i * 5))s"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "artifact not visible after 60s — proceeding anyway"
+          exit 0
 
       - name: Deploy to GitHub Pages
         id: deployment
