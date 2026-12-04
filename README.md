@@ -139,7 +139,7 @@ VINGROUP_GROUP   = "Vingroup Ecosystem"
 | Ticker universe | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?exchange=HSX\|HNX\|UPCOM` | Daily | `fetch_fundamentals.py` |
 | Index membership | `GET {BASE}/api/v3/market_data/price_board/stock/list_stock_info?index_code=VN30…` | Daily | `index_scope.py` |
 | Sector / ICB group | local `industry.csv` (+ sector-index lookup fallback) | Daily | `classification.py` |
-| Quarterly statements | `POST/GET https://ysradarapi.*/api/v3/vietstock/financial_statement/report` (`KQKD`, `CDKT`) | Daily | `statements.py` |
+| Quarterly statements | `GET https://ysradar.yuanta.com.vn` or `…ysradarapi…/api/v3/vietstock/financial_statement/report` (`KQKD`, `CDKT`); host with fallback — ysradar first, because ysradarapi often times out from CI IPs | Daily | `statements.py` |
 | Shares outstanding | contributed-capital line inside the balance sheet | Daily | `fetch_fundamentals.py` |
 
 **Coverage:** statements and derived fundamentals are stored for all three markets
@@ -155,15 +155,18 @@ would be fabricated — breadth (MA / RSI / composite) for all 25 indexes includ
 lives in the sibling market-breadth tracker. A scope refresh that fails keeps the previous
 membership, and the dashboard dropdown simply disappears until the first successful run.
 
-**Adjustment storms:** if the vendor restates its whole price history, every ticker's
-15-day overlap mismatches at once and inline full re-downloads would storm the API and
-die on the failure-rate gate (that is what killed the 2026-12-04 run). The daily job now
-caps inline re-downloads at `max(STORM_MIN_TICKERS, STORM_PCT x universe)`, marks the
-rest `needs_backfill`, exits 3 and points at `scripts/backfill_5y_history.py` (paced,
-single writer). The first mismatching tickers' overlap ratios are committed to
-`data/monitor/daily_status.json` (`adjusted_samples`), so a restatement is diagnosable
-from the repo without reading logs. A ~1000x overlap ratio is a unit/precision anomaly:
-the ticker fails loudly instead of being re-downloaded into a corrupted regime.
+**Adjustment storms:** inline full re-downloads are cheap — a corporate-action month
+mismatches ~25% of the universe and finishes in seconds — so the daily job caps them on
+*API distress*, not on the mismatch count: once syncs fail faster than `max(STORM_FAIL_MIN,
+STORM_FAIL_PCT x done)` the inline re-downloads stop (backstop: >`STORM_BACKSTOP_PCT` of
+the universe mismatching, i.e. a vendor-wide rebase). Capped runs mark the rest
+`needs_backfill`, exit 3 and point at `scripts/backfill_5y_history.py` (paced, single
+writer). The first mismatching tickers' overlap ratios are committed to
+`data/monitor/daily_status.json` (`adjusted_samples`), so any restatement is diagnosable
+from the repo without reading logs: `min=0` means only some overlap dates moved (a split
+or bonus-share date inside the window), a constant shift means a re-adjusted series, and
+a ~1000x ratio is a unit/precision anomaly — that ticker fails loudly and its stored rows
+are kept rather than re-downloaded into a corrupted regime.
 
 **Financial-sector statements:** banks, securities and insurance companies build their
 KQKD/CDKT differently from non-financial firms — banks use the Circular-49 balance sheet

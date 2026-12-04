@@ -2,11 +2,13 @@
 from datetime import date
 
 from scripts import config as C
+import pytest
+
 from scripts.fundamentals_api import (
-    assumed_publish, expected_latest_quarter, parse_date, parse_report, prev_quarter,
-    quarter_end, sane_period_end, walk_back,
+    FundamentalsClient, assumed_publish, expected_latest_quarter, parse_date, parse_report,
+    prev_quarter, quarter_end, sane_period_end, walk_back,
 )
-from scripts.yuanta_api import vn_midnight_epoch
+from scripts.yuanta_api import YuantaAPIError, vn_midnight_epoch
 
 from .conftest import FakeStatementClient
 
@@ -80,3 +82,33 @@ def test_walk_back_uses_config_floor_by_default(monkeypatch):
     # first window already touches the floor year -> exactly one call, 2025Q3..2026Q3
     assert min((r["year"], r["term"]) for r in rows) == (2025, 3)
     assert len(c.calls) == 1
+
+
+class _HostProbe(FundamentalsClient):
+    """Transport stub: records every host tried, fails the ones listed as dead."""
+    def __init__(self, dead):
+        super().__init__()
+        self.calls, self.dead = [], set(dead)
+
+    def _get(self, url, params=None):
+        self.calls.append(url)
+        if any(url.startswith(d) for d in self.dead):
+            raise YuantaAPIError("connect timeout")
+        return {"success": True, "response": {"ping": 1}}
+
+
+def test_report_falls_back_to_second_host_and_pins_it():
+    probe = _HostProbe(["https://ysradar.yuanta.com.vn"])
+    assert probe.report("VCB", "KQKD", 2026, 3) == {"ping": 1}
+    assert len(probe.calls) == 2 and probe.calls[1].startswith("https://ysradarapi.")
+    probe.calls.clear()
+    probe.report("VCB", "KQKD", 2026, 3)          # pinned host used; dead one never retried
+    assert len(probe.calls) == 1
+
+
+def test_report_raises_when_every_host_is_dead():
+    probe = _HostProbe(["https://ysradar.yuanta.com.vn", "https://ysradarapi.yuanta.com.vn"])
+    with pytest.raises(YuantaAPIError):
+        probe.report("VCB", "KQKD", 2026, 3)
+    assert len(probe.calls) == 2
+

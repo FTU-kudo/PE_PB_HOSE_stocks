@@ -68,12 +68,17 @@ class SyncResult:
     note: str | None = None           # overlap rel stats, committed to daily_status.json for diagnosis
 
 
-# A vendor-wide restatement (new adjustment regime) shows up as EVERY ticker mismatching its
-# overlap at once. Inline full re-downloads for the whole universe then storm the API, get
-# rate-limited and the failure-rate gate kills the run. Cap the inline re-downloads instead
-# and point the operator at the paced rebuild tool.
-def storm_threshold(universe_size: int) -> int:
-    return max(C.STORM_MIN_TICKERS, int(C.STORM_PCT * universe_size))
+# Inline full re-downloads are cheap (a corporate-action month mismatches ~25% of the
+# universe and completes in seconds), so the cap must fire on API DISTRESS, not on the
+# mismatch count: a busy dividend season is not a storm. Two triggers:
+#   distress  - syncs are actually failing faster than the edge tolerates
+#   backstop  - so many tickers mismatch that the vendor rebased its whole history
+# Capped runs mark the rest needs_backfill, exit 3 and point at the paced rebuild tool.
+def storm_capped(storm: dict, universe_size: int) -> bool:
+    done, failed, adjusted = storm["done"], storm["failed"], storm["adjusted"]
+    if done >= 20 and failed > max(C.STORM_FAIL_MIN, C.STORM_FAIL_PCT * done):
+        return True
+    return adjusted > C.STORM_BACKSTOP_PCT * universe_size
 
 
 # ---------------------------------------------------------------- helpers
@@ -262,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
     full_start = (now.date() - timedelta(days=int(C.BACKFILL_YEARS) * 365 + 10))
 
     results: list[SyncResult] = []
-    storm = {"adjusted": 0, "capped": False}
+    storm = {"adjusted": 0, "failed": 0, "done": 0, "capped": False}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
         fut_ticker = {ex.submit(sync_symbol, client, t, by_ticker.get(t), now, session, final, full_start, storm): t
                       for t in universe}
@@ -276,12 +281,16 @@ def main(argv: list[str] | None = None) -> int:
                 log.exception("uncaught crash while syncing %s", ticker)
                 r = SyncResult(ticker, "failed", error=f"uncaught {type(e).__name__}: {e}"[:300])
             results.append(r)
+            storm["done"] += 1
+            if r.status == "failed":
+                storm["failed"] += 1
             if r.status == "adjusted":
                 storm["adjusted"] += 1
-                if not storm["capped"] and storm["adjusted"] > storm_threshold(len(universe)):
-                    storm["capped"] = True
-                    log.error("adjustment storm: %d/%d tickers mismatch their overlap at once - capping inline "
-                              "full re-downloads; the rest are marked needs_backfill", storm["adjusted"], len(universe))
+            if not storm["capped"] and storm_capped(storm, len(universe)):
+                storm["capped"] = True
+                log.error("adjustment storm (%d mismatched, %d/%d syncs failed): capping inline full "
+                          "re-downloads; the rest are marked needs_backfill",
+                          storm["adjusted"], storm["failed"], storm["done"])
             if i % 100 == 0:
                 log.info("progress %d/%d (%.0fs)", i, len(universe), time.time() - t0)
     counts = Counter(r.status for r in results)
@@ -293,10 +302,10 @@ def main(argv: list[str] | None = None) -> int:
                          {"updated_at": utc_now_iso(), "session": session.isoformat(),
                           "results": dict(counts), "failures": failures[:50], "snapshot_rows": 0,
                           "adjustment_storm": True, "adjusted_samples": samples})
-        log.error("vendor appears to have restated its price history (%d tickers mismatched at once). "
-                  "Run scripts/backfill_5y_history.py (paced, one writer) to rebuild in one pass; "
-                  "see data/monitor/daily_status.json adjusted_samples for the overlap ratios.",
-                  storm["adjusted"])
+        log.error("sync is distressed (%d mismatched, %d/%d failed) - the API is not tolerating the "
+                  "re-download load. Run scripts/backfill_5y_history.py (paced, one writer) to rebuild "
+                  "in one pass; see data/monitor/daily_status.json adjusted_samples for the overlap "
+                  "ratios.", storm["adjusted"], storm["failed"], storm["done"])
         return 3
     adjusted = sorted(r.ticker for r in results if r.status == "adjusted")
     log.info("history sync: %s | adjusted: %d | %.0fs", dict(counts), len(adjusted), time.time() - t0)
