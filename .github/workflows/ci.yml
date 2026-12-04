@@ -10,7 +10,6 @@ on:
       - 'scripts/**'
       - 'tests/**'
       - 'requirements.txt'
-      - 'vercel.json'
       - '.github/workflows/**'
   push:
     branches: ['main']
@@ -18,7 +17,6 @@ on:
       - 'scripts/**'
       - 'tests/**'
       - 'requirements.txt'
-      - 'vercel.json'
       - '.github/workflows/**'
   workflow_dispatch:
 
@@ -60,18 +58,15 @@ jobs:
             exit 1
           fi
 
-      - name: Validate workflow YAML, vercel.json & file path headers
+      - name: Validate workflow YAML & file path headers
         run: |
           python - <<'PY'
-          import json
           from pathlib import Path
           import yaml
 
           for p in sorted(Path('.github/workflows').glob('*.yml')):
               yaml.safe_load(p.read_text(encoding='utf-8'))
               print('YAML OK:', p)
-          json.loads(Path('vercel.json').read_text(encoding='utf-8'))
-          print('JSON OK: vercel.json')
 
           # Every hand-edited source/workflow/test file starts with a comment naming its repo path
           # (strict JSON / generated HTML-parquet-CSV files are exempt).

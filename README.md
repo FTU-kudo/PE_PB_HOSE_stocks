@@ -246,13 +246,14 @@ Secrets and variables → Actions*, it can be deleted.
 **Settings → Pages → Source: GitHub Actions**
 *(We use a custom workflow `.github/workflows/deploy_pages.yml` with a 30-minute timeout instead of the default branch deploy).*
 
-**Option B — Vercel (same static `docs/` site, zero code changes):**
-1. Vercel → **Add New → Project** → import `FTU-kudo/PE_PB_HOSE_stocks`.
-2. Leave **Root Directory** at the repository root (do **not** set it to `frontend` — this repo has no Next.js app). The committed `vercel.json` already sets a no-op build and `outputDirectory: "docs"`.
-3. Framework Preset: **Other**. Leave Build Command / Output Directory / Install Command on *Override off* so `vercel.json` is used. No environment variables are needed.
-4. Click **Deploy**. Every push to `main` that updates `docs/` (each daily P/E & P/B run and every history rebuild) automatically redeploys.
-   *(Alternative without `vercel.json`: set Root Directory = `docs`, Framework = Other, Build Command empty.)*
-   *(Note: `vercel.json` is strict JSON, so it is the one file that cannot carry a `// path` comment on line 1.)*
+**Option B — Vercel (already connected to this repo):**
+The Vercel project `kudos2/pe-pb-hose-stocks` already deploys `main` automatically from the
+prebuilt static `docs/` folder (no `vercel.json` is used, so Vercel dashboard settings stay the
+single source of truth). Every daily P/E & P/B push to `main` updates both GitHub Pages and Vercel.
+If you ever re-create the Vercel project: Framework Preset = **Other**, **Root Directory = `docs`**
+(or Root Directory = repo root with Build Command empty and Output Directory = `docs`), no
+environment variables. Do not add a root `vercel.json` with a `buildCommand` on top of dashboard
+output overrides — Vercel rejects that combination.
 
 ### 4 — First manual run (in order)
 
