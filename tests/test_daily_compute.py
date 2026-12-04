@@ -150,3 +150,31 @@ def test_daily_end_to_end(data_dir, monkeypatch):
     assert dc.main(["--force"]) == 0
     hist2 = pd.read_parquet(data_dir / "ticker_history.parquet")
     assert len(hist2) == len(hist)
+
+
+def test_uncaught_crash_in_one_ticker_does_not_abort_the_run(data_dir, monkeypatch):
+    """sync_symbol catches the expected errors; an unexpected one (malformed bar, dtype
+    surprise) must isolate to that ticker instead of killing the whole daily publish."""
+    days = trading_days(date(2026, 11, 23), 3)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    syms = ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "BOOM")   # 1 failure in 7 stays under the 20% gate
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), "AAA": bars(50.0), "DDD": bars(40.0)},
+                             stocks=[{"symbol": s, "exchange": "HSX", "type": "ST"} for s in syms])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    orig = dc.sync_symbol
+
+    def flaky(client, ticker, *a, **k):
+        if ticker == "BOOM":
+            raise TypeError("malformed bar from vendor")
+        return orig(client, ticker, *a, **k)
+
+    monkeypatch.setattr(dc, "sync_symbol", flaky)
+    assert dc.main([]) == 0
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    failed = {f["ticker"]: f["error"] for f in status["failures"]}
+    assert "BOOM" in failed and "TypeError" in failed["BOOM"]
+    assert "AAA" not in failed
+    hist = pd.read_parquet(data_dir / "ticker_history.parquet")
+    assert "BOOM" not in set(hist["ticker"])       # the healthy tickers still published
+    assert {"AAA", "DDD"} <= set(hist["ticker"])
