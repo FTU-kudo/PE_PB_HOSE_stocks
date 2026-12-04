@@ -69,7 +69,7 @@ jobs:
             echo "No changes to commit."
           else
             DATE=$(date -u '+%Y-%m-%d')
-            git commit -m "📜 History rebuild ${DATE} [skip ci]"
+            git commit -m "📜 History rebuild ${DATE}"
             for i in 1 2 3; do
               git pull --rebase origin main && git push origin main && break
               echo "Push attempt $i failed. Waiting 10s..."

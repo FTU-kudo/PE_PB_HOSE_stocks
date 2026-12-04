@@ -68,12 +68,15 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name  "github-actions[bot]"
-          git add data/ docs/
-          if git diff --staged --quiet; then
+            git add data/ docs/
+            # NOTE: deliberately NO [skip ci] here — the Deploy to GitHub Pages
+            # workflow triggers on every push touching docs/, so dropping the
+            # marker is what re-publishes the dashboard after each daily run.
+            if git diff --staged --quiet; then
             echo "No changes to commit."
           else
             SESSION=$(python -c "import json; print(json.load(open('data/monitor/daily_status.json')).get('session', 'unknown'))" 2>/dev/null || echo unknown)
-            git commit -m "📊 P/E P/B daily update ${SESSION} [skip ci]"
+            git commit -m "📊 P/E P/B daily update ${SESSION}"
             for i in 1 2 3; do
               git pull --rebase origin main && git push origin main && break
               echo "Push attempt $i failed. Waiting 10s..."

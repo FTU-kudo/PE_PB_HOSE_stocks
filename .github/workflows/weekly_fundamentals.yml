@@ -78,7 +78,7 @@ jobs:
           else
             DATE=$(date -u '+%Y-%m-%d')
             COUNT=$(python -c "import pandas as pd; print(len(pd.read_parquet('data/fundamentals.parquet')))" 2>/dev/null || echo "?")
-            git commit -m "🔄 Weekly fundamentals refresh ${DATE} (${COUNT} tickers) [skip ci]"
+            git commit -m "🔄 Weekly fundamentals refresh ${DATE} (${COUNT} tickers)"
             for i in 1 2 3; do
               git pull --rebase origin main && git push origin main && break
               echo "Push attempt $i failed. Waiting 10s..."
