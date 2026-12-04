@@ -178,3 +178,65 @@ def test_uncaught_crash_in_one_ticker_does_not_abort_the_run(data_dir, monkeypat
     hist = pd.read_parquet(data_dir / "ticker_history.parquet")
     assert "BOOM" not in set(hist["ticker"])       # the healthy tickers still published
     assert {"AAA", "DDD"} <= set(hist["ticker"])
+
+
+def test_adjustment_storm_caps_inline_redownloads_and_exits_3(data_dir, monkeypatch):
+    """A vendor-wide restatement must not storm the API: cap inline re-downloads,
+    mark the rest needs_backfill, exit 3 with a committed diagnosis."""
+    days = trading_days(date(2026, 11, 23), 3)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    syms = ("AAA", "BBB", "CCC")
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), **{s: bars(50.0) for s in syms}},
+                             stocks=[{"symbol": s, "exchange": "HSX", "type": "ST"} for s in syms])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": t, "close": 50.0 * 2.0 * 1000.0} for t in syms for d in days[:-1]]  # 2x off
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
+    monkeypatch.setattr(C, "STORM_MIN_TICKERS", 1)
+    monkeypatch.setattr(C, "STORM_PCT", 0.2)
+
+    assert dc.main(["--workers", "1"]) == 3           # sequential -> deterministic cap order
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    assert status["adjustment_storm"] is True
+    assert status["results"].get("adjusted", 0) >= 1
+    assert any("needs_backfill" in f["error"] for f in status["failures"])
+    assert status["adjusted_samples"] and "rel med=" in status["adjusted_samples"][0]["note"]
+
+
+def test_unit_anomaly_fails_loudly_without_redownloading(data_dir, monkeypatch):
+    """A ~1000x overlap ratio is a unit/precision change, not an adjustment: never
+    re-download (that would corrupt the series), fail the ticker and keep publishing."""
+    days = trading_days(date(2026, 11, 23), 3)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    syms = ("AAA", "BBB", "CCC", "DDD", "EEE")
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), **{s: bars(50.0) for s in syms}},
+                             stocks=[{"symbol": s, "exchange": "HSX", "type": "ST"} for s in syms])
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": "AAA", "close": 50.0 * 1000.0 * 1000.0} for d in days[:-1]]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))   # 1000x off = unit flip
+
+    assert dc.main(["--workers", "1"]) == 0
+    calls = [c for c in fake.history_calls if c[0] == "AAA"]
+    assert len(calls) == 1                            # overlap fetch only - no full re-download
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    failed = {f["ticker"]: f["error"] for f in status["failures"]}
+    assert "unit anomaly" in failed.get("AAA", "")
+    hist = pd.read_parquet(data_dir / "ticker_history.parquet")
+    aaa = hist[hist["ticker"] == "AAA"]               # stored rows kept as-is ...
+    assert set(aaa["date"]) == {pd.Timestamp(d) for d in days[:-1]}    # ... no new dates appended
+    assert (aaa["close"] == 50.0 * 1000.0 * 1000.0).all()              # ... and values untouched
+    sess = hist[hist["date"] == pd.Timestamp(days[-1])]
+    assert set(sess["ticker"]) == {"BBB", "CCC", "DDD", "EEE"}         # healthy tickers published
+
+
+def test_fundamentals_staleness_uses_recorded_fetch_date_not_mtime(data_dir, monkeypatch, caplog):
+    import logging
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    path = data_dir / "fundamentals.parquet"
+    df = pd.read_parquet(path)
+    df["fetched_date"] = "2025-01-01"                 # old on paper, mtime is "today" after checkout
+    write_parquet_if_changed(path, df)
+    with caplog.at_level(logging.WARNING, logger="daily"):
+        fund = dc.load_fundamentals()
+    assert fund is not None and "days old" in caplog.text

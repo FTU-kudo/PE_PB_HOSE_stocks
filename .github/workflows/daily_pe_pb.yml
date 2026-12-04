@@ -58,6 +58,7 @@ jobs:
           fi
 
       - name: Compute daily P/E & P/B
+        id: compute
         run: |
           FORCE=""
           if [ "${{ inputs.force_run }}" = "true" ]; then FORCE="--force"; fi
@@ -76,18 +77,29 @@ jobs:
         run: python scripts/build_dashboard.py
 
       - name: Commit and push data + dashboard
+        # always(): a failed compute (e.g. adjustment storm, exit 3) must still commit the
+        # diagnostic data/monitor/*.json so the run is diagnosable from the repo alone.
+        # On failure only data/monitor/ is staged, so a half-written parquet can never slip in.
+        if: always()
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name  "github-actions[bot]"
+          OUT="${{ steps.compute.outcome }}"
+          if [ "$OUT" = "success" ]; then
             git add data/ docs/
-            # NOTE: deliberately NO [skip ci] here — the Deploy to GitHub Pages
-            # workflow triggers on every push touching docs/, so dropping the
-            # marker is what re-publishes the dashboard after each daily run.
-            if git diff --staged --quiet; then
+            MSG="📊 P/E P/B daily update"
+          else
+            git add data/monitor/ 2>/dev/null || true
+            MSG="🩺 daily run diagnostics (compute: $OUT)"
+          fi
+          # NOTE: deliberately NO [skip ci] here — the Deploy to GitHub Pages
+          # workflow triggers on every push touching docs/, so dropping the
+          # marker is what re-publishes the dashboard after each daily run.
+          if git diff --staged --quiet; then
             echo "No changes to commit."
           else
             SESSION=$(python -c "import json; print(json.load(open('data/monitor/daily_status.json')).get('session', 'unknown'))" 2>/dev/null || echo unknown)
-            git commit -m "📊 P/E P/B daily update ${SESSION}"
+            git commit -m "${MSG} ${SESSION}"
             for i in 1 2 3; do
               git pull --rebase origin main && git push origin main && break
               echo "Push attempt $i failed. Waiting 10s..."

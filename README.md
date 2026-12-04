@@ -155,6 +155,16 @@ would be fabricated — breadth (MA / RSI / composite) for all 25 indexes includ
 lives in the sibling market-breadth tracker. A scope refresh that fails keeps the previous
 membership, and the dashboard dropdown simply disappears until the first successful run.
 
+**Adjustment storms:** if the vendor restates its whole price history, every ticker's
+15-day overlap mismatches at once and inline full re-downloads would storm the API and
+die on the failure-rate gate (that is what killed the 2026-12-04 run). The daily job now
+caps inline re-downloads at `max(STORM_MIN_TICKERS, STORM_PCT x universe)`, marks the
+rest `needs_backfill`, exits 3 and points at `scripts/backfill_5y_history.py` (paced,
+single writer). The first mismatching tickers' overlap ratios are committed to
+`data/monitor/daily_status.json` (`adjusted_samples`), so a restatement is diagnosable
+from the repo without reading logs. A ~1000x overlap ratio is a unit/precision anomaly:
+the ticker fails loudly instead of being re-downloaded into a corrupted regime.
+
 **Financial-sector statements:** banks, securities and insurance companies build their
 KQKD/CDKT differently from non-financial firms — banks use the Circular-49 balance sheet
 ("Vốn và các quỹ / Capital and Reserves" instead of a "Vốn chủ sở hữu" line), securities
