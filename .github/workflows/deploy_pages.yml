@@ -1,6 +1,16 @@
 # .github/workflows/deploy_pages.yml
 name: Deploy to GitHub Pages
 
+# PREREQUISITE (one-time, repository owner only, cannot be automated):
+#   Settings → Pages → Build and deployment → Source → GitHub Actions
+# Creating a Pages site is a repository-ADMINISTRATION operation: `POST /pages`
+# requires administration:write, a scope GITHUB_TOKEN can never hold, no matter
+# what the permissions: block requests (confirmed upstream in
+# actions/configure-pages#40). The preflight step below therefore checks for an
+# existing site and, when absent, fails with the exact owner instruction in the
+# job summary instead of an opaque 403. Do NOT re-add `enablement: true` to
+# configure-pages — it can never work here and hides the real prerequisite.
+
 on:
   push:
     branches: ["main"]
@@ -28,25 +38,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Diagnostics — Pages API access
+      - name: Preflight — Pages site must exist
+        id: preflight
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Prints exactly what the Pages API says, so a red "Setup Pages"
-          # step is self-explaining in the job log (403 = workflow permissions,
-          # 404 = no Pages site yet, 200 = site exists).
           code=$(curl -s -o /tmp/pages.json -w '%{http_code}' \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/pages") || code="curl-failed"
           echo "GET /repos/${{ github.repository }}/pages -> HTTP ${code}"
-          head -c 600 /tmp/pages.json 2>/dev/null || true
-          echo ""
+          if [ "$code" = "200" ]; then
+            echo "Pages site present — deploying."
+            exit 0
+          fi
+          {
+            echo "## ❌ GitHub Pages is not enabled for this repository"
+            echo ""
+            echo "The deploy cannot run until the repository owner turns Pages on **once**:"
+            echo ""
+            echo "1. Open <https://github.com/${{ github.repository }}/settings/pages>"
+            echo "2. Under **Build and deployment → Source**, choose **GitHub Actions**"
+            echo "3. Re-run this workflow (Actions → Deploy to GitHub Pages → Run workflow),"
+            echo "   or push any change under \`docs/\`"
+            echo ""
+            echo "No workflow file can create the site itself: \`POST /pages\` requires repository-"
+            echo "administration rights that \`GITHUB_TOKEN\` can never hold (actions/configure-pages#40)."
+            echo "The workflow token received HTTP ${code} on \`GET /pages\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=GitHub Pages not enabled::One-time owner action required — Settings → Pages → Source: GitHub Actions (full steps in the job summary). Workflow token got HTTP ${code} on GET /pages."
+          exit 1
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v4
