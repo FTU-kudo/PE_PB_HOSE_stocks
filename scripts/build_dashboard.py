@@ -47,7 +47,89 @@ SECTOR_TRANSLATION = {
     'Tài chính khác': 'Other Financials',
     'Unknown': 'Unknown',
     'Vingroup Ecosystem': 'Vingroup Ecosystem',
-    'VN-Index': 'VN-Index'
+    'VN-Index': 'VN-Index',
+    # --- current ICB level-2 sector names (post-migration classification) ---
+    'Công nghệ Thông tin': 'Information Technology',
+    'Du lịch và Giải trí': 'Travel & Leisure',
+    'Dầu khí': 'Oil & Gas',
+    'Dịch vụ tài chính': 'Financial Services',
+    'Hàng & Dịch vụ Công nghiệp': 'Industrial Goods & Services',
+    'Hàng cá nhân & Gia dụng': 'Personal & Household Goods',
+    'Thực phẩm và đồ uống': 'Food & Beverage',
+    'Truyền thông': 'Telecommunications & Media',
+    'Tài nguyên Cơ bản': 'Basic Resources',
+    'Xây dựng và Vật liệu': 'Construction & Materials',
+    'Y tế': 'Health Care',
+    'Ô tô và phụ tùng': 'Automobiles & Parts',
+    'Điện, nước & xăng dầu khí đốt': 'Utilities',
+    # --- legacy group names still present in the 5-year sector history ---
+    'SX Nhựa - Hóa chất': 'Plastics & Chemicals'
+}
+
+# ICB level-4 industry names as stored by classification.py (Vietnamese) -> English.
+# The English page renders these in the stock table; the Vietnamese page keeps them raw.
+INDUSTRY_TRANSLATION = {
+    'Bán lẻ phức hợp': 'General Retail',
+    'Bảo hiểm nhân thọ': 'Life Insurance',
+    'Bảo hiểm phi nhân thọ': 'Non-Life Insurance',
+    'Bất động sản': 'Real Estate',
+    'Chuyển phát nhanh': 'Courier Services',
+    'Chăm sóc y tế': 'Health Care Services',
+    'Containers & Đóng gói': 'Containers & Packaging',
+    'Công nghiệp phức hợp': 'Industrial Conglomerates',
+    'Dược phẩm': 'Pharmaceuticals',
+    'Dịch vụ Máy tính': 'Computer Services',
+    'Dịch vụ giải trí': 'Recreation Services',
+    'Dịch vụ tiêu dùng chuyên ngành': 'Specialized Consumer Services',
+    'Dịch vụ truyền thông': 'Media Services',
+    'Dịch vụ vận tải': 'Transportation Services',
+    'Giải trí & Truyền thông': 'Entertainment & Media',
+    'Hàng May mặc': 'Clothing & Accessories',
+    'Hàng cá nhân': 'Personal Products',
+    'Hàng không': 'Airlines',
+    'Hàng điện & điện tử': 'Electrical & Electronic Goods',
+    'Internet': 'Internet',
+    'Khai khoáng': 'Mining',
+    'Kho bãi, hậu cần và bảo dưỡng': 'Warehousing & Logistics',
+    'Khách sạn': 'Hotels',
+    'Lâm sản và Chế biến gỗ': 'Forestry & Wood Products',
+    'Lốp xe': 'Tires',
+    'Máy công nghiệp': 'Industrial Machinery',
+    'Môi giới chứng khoán': 'Securities Brokerage',
+    'Ngân hàng': 'Banking',
+    'Nhựa, cao su & sợi': 'Plastics, Rubber & Textiles',
+    'Nuôi trồng nông & hải sản': 'Farming & Aquaculture',
+    'Nước': 'Water',
+    'Phân phối hàng chuyên dụng': 'Specialized Wholesale',
+    'Phân phối thực phẩm': 'Food Distribution',
+    'Phân phối xăng dầu & khí đốt': 'Petroleum & Gas Distribution',
+    'Phần mềm': 'Software',
+    'Sách, ấn bản & sản phẩm văn hóa': 'Books, Publications & Cultural Products',
+    'Sản phẩm hóa dầu, Nông dược & Hóa chất khác': 'Petrochemicals, Agrochemicals & Other Chemicals',
+    'Sản xuất & Phân phối Điện': 'Electricity Production & Distribution',
+    'Sản xuất bia': 'Brewers',
+    'Sản xuất giấy': 'Paper Products',
+    'Sản xuất và Khai thác dầu khí': 'Oil & Gas Production',
+    'Sản xuất ô tô': 'Automobile Manufacturing',
+    'Thiết bị gia dụng': 'Household Appliances',
+    'Thiết bị viễn thông': 'Telecommunications Equipment',
+    'Thiết bị và Dịch vụ Dầu khí': 'Oil & Gas Equipment & Services',
+    'Thiết bị văn phòng': 'Office Equipment',
+    'Thiết bị y tế': 'Medical Equipment',
+    'Thiết bị điện': 'Electrical Equipment',
+    'Thuốc lá': 'Tobacco',
+    'Thép và sản phẩm thép': 'Steel',
+    'Thực phẩm': 'Food Products',
+    'Tài chính cá nhân': 'Consumer Finance',
+    'Tư Vấn, Định giá, Môi giới Bất động sản': 'Real Estate Consultancy, Valuation & Brokerage',
+    'Tư vấn & Hỗ trợ KD': 'Business Consulting & Support',
+    'Vận tải Thủy': 'Marine Shipping',
+    'Vận tải hành khách & Du lịch': 'Passenger Transport & Travel',
+    'Vật liệu xây dựng & Nội thất': 'Construction Materials & Furnishings',
+    'Xây dựng': 'Construction',
+    'Đồ chơi': 'Toys',
+    'Đồ gia dụng một lần': 'Disposable Household Goods',
+    'Đồ uống & giải khát': 'Beverages'
 }
 
 UI_STR = {
@@ -185,7 +267,7 @@ def translate_df(df, lang):
     if lang == "en":
         if "group" in df.columns: df["group"] = df["group"].map(lambda x: SECTOR_TRANSLATION.get(x, x))
         if "sector" in df.columns: df["sector"] = df["sector"].map(lambda x: SECTOR_TRANSLATION.get(x, x))
-        if "industry" in df.columns: df["industry"] = df["industry"].map(lambda x: SECTOR_TRANSLATION.get(x, x))
+        if "industry" in df.columns: df["industry"] = df["industry"].map(lambda x: INDUSTRY_TRANSLATION.get(x, x))
     return df
 
 def build_payload(tl, t5y, sl, s5y, ld, lang):
