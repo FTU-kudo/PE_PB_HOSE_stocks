@@ -192,9 +192,6 @@ def test_adjustment_storm_caps_inline_redownloads_and_exits_3(data_dir, monkeypa
     _fund_parquet(data_dir / "fundamentals.parquet")
     rows = [{"date": d, "ticker": t, "close": 50.0 * 2.0 * 1000.0} for t in syms for d in days[:-1]]  # 2x off
     write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
-    monkeypatch.setattr(C, "STORM_MIN_TICKERS", 1)
-    monkeypatch.setattr(C, "STORM_PCT", 0.2)
-
     assert dc.main(["--workers", "1"]) == 3           # sequential -> deterministic cap order
     status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
     assert status["adjustment_storm"] is True
@@ -240,3 +237,32 @@ def test_fundamentals_staleness_uses_recorded_fetch_date_not_mtime(data_dir, mon
     with caplog.at_level(logging.WARNING, logger="daily"):
         fund = dc.load_fundamentals()
     assert fund is not None and "days old" in caplog.text
+
+
+def test_distress_caps_inline_redownloads_even_with_few_mismatches(data_dir, monkeypatch):
+    """A corporate-action month mismatches ~25% of the universe and must NOT cap; actual
+    API distress (syncs failing) must cap early instead of storming the edge."""
+    days = trading_days(date(2026, 11, 23), 3)
+    bars = lambda c: [{"date": d, "o": c, "h": c * 1.01, "l": c * 0.99, "c": c, "v": 100} for d in days]
+    syms = [f"X{i:02d}" for i in range(24)]
+    bad = set(sorted(syms)[:6])
+    fake = FakeHistoryClient({"VNINDEX": bars(1600.0), **{s: bars(50.0) for s in syms}},
+                             stocks=[{"symbol": s, "exchange": "HSX", "type": "ST"} for s in syms])
+    orig_hist = fake.history
+
+    def flaky(symbol, start, end_epoch=None):
+        if symbol in bad:
+            raise YuantaAPIError("edge refused the connection")
+        return orig_hist(symbol, start, end_epoch)
+
+    fake.history = flaky
+    monkeypatch.setattr(dc, "YuantaClient", lambda *a, **k: fake)
+    _fund_parquet(data_dir / "fundamentals.parquet")
+    rows = [{"date": d, "ticker": t, "close": 50.0 * 2.0 * 1000.0} for t in syms for d in days[:-1]]
+    write_parquet_if_changed(C.TICKER_HIST_FILE, pd.DataFrame(rows))
+
+    assert dc.main(["--workers", "1"]) == 3
+    status = json.loads((data_dir / "monitor" / "daily_status.json").read_text(encoding="utf-8"))
+    assert status["adjustment_storm"] is True
+    assert status["results"].get("failed", 0) >= 6                 # the distressed syncs
+    assert any("needs_backfill" in f["error"] for f in status["failures"])

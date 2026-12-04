@@ -150,13 +150,33 @@ def parse_report(resp: dict, report_type: str) -> list[dict]:
 
 # ---------------------------------------------------------------- client
 class FundamentalsClient(YuantaClient):
+    """Statements client with host fallback: the two vendor hosts are not equally reachable
+    from every IP (see config.FIN_REPORT_HOSTS); the first host that answers is pinned for
+    the rest of the run so a dead host is never re-tried thousands of times."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._fin_url: str | None = None
+
     def report(self, stock: str, report_type: str, year: int, q: int) -> dict:
-        js = self._get(C.URL_FIN_REPORT, {
-            "lang": "vi", "page_index": 1, "page_size": 5, "report_term_type": 2, "report_type": report_type,
-            "stock_code": stock, "term_code": f"Q{q}", "unit": C.FUND_UNIT, "year_period": year})
-        if not isinstance(js, dict) or not js.get("success"):
-            raise YuantaAPIError(f"{report_type} {stock} {year}Q{q}: {str(js)[:200]}")
-        return js.get("response") or {}
+        params = {"lang": "vi", "page_index": 1, "page_size": 5, "report_term_type": 2,
+                  "report_type": report_type, "stock_code": stock, "term_code": f"Q{q}",
+                  "unit": C.FUND_UNIT, "year_period": year}
+        hosts = ([self._fin_url] if self._fin_url else []) + \
+                [h for h in C.FIN_REPORT_HOSTS if h != self._fin_url]
+        last: YuantaAPIError | None = None
+        for host in hosts:
+            try:
+                js = self._get(host + C.FIN_REPORT_PATH, params)
+            except YuantaAPIError as e:
+                log.warning("statement host %s failed (%s) - trying the next host", host, e)
+                last = e
+                continue
+            if not isinstance(js, dict) or not js.get("success"):
+                raise YuantaAPIError(f"{report_type} {stock} {year}Q{q}: {str(js)[:200]}")
+            self._fin_url = host
+            return js.get("response") or {}
+        raise last
 
 
 def walk_back(client, stock: str, report_type: str, anchor: tuple[int, int],

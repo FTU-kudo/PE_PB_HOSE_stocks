@@ -44,7 +44,12 @@ BASE = "https://ysradar.yuanta.com.vn"
 URL_INDEX_LIST = f"{BASE}/api/v3/market_data/price_board/index/list_index"
 URL_STOCK_INFO = f"{BASE}/api/v3/market_data/price_board/stock/list_stock_info"
 URL_HISTORY = f"{BASE}/v2/tradingview/history"
-URL_FIN_REPORT = "https://ysradarapi.yuanta.com.vn/api/v3/vietstock/financial_statement/report"
+# The statements API is served from two hosts. From GitHub-runner IPs ysradarapi frequently
+# times out at connect while ysradar (the price host) answers fine, so try ysradar first and
+# pin, for the lifetime of the client, whichever host answered.
+FIN_REPORT_PATH = "/api/v3/vietstock/financial_statement/report"
+FIN_REPORT_HOSTS = ("https://ysradar.yuanta.com.vn", "https://ysradarapi.yuanta.com.vn")
+URL_FIN_REPORT = FIN_REPORT_HOSTS[0] + FIN_REPORT_PATH
 
 # ---- HTTP / session timing -------------------------------------------------------
 HTTP_TIMEOUT = 30
@@ -52,8 +57,9 @@ HTTP_RETRIES = 5
 MAX_WORKERS = 8
 SESSION_FINAL_AT = time(15, 15)   # bars dated "today" are dropped before this time (ICT)
 OVERLAP_DAYS = 15                 # re-fetched each daily run to detect price adjustments
-STORM_MIN_TICKERS = 20          # inline full re-downloads capped once MORE than this many tickers
-STORM_PCT = 0.25                # ... mismatch their overlap at once (vendor-wide restatement)
+STORM_FAIL_MIN = 5              # inline re-downloads are capped once this many syncs fail ...
+STORM_FAIL_PCT = 0.05           # ... or this share of finished syncs fail (API distress)
+STORM_BACKSTOP_PCT = 0.6        # ... or this share of the universe mismatches (vendor rebase)
 ADJUSTMENT_TOL = 1e-4             # relative close mismatch that triggers a full re-download
 SAFE_NAME = r"^[A-Za-z0-9_.\-]{1,32}$"
 
