@@ -72,6 +72,9 @@ jobs:
             echo "::warning::index_scope.py failed - index_history.parquet keeps its previous state"
           fi
 
+      - name: Validate translations on fresh data
+        run: python -m pytest tests/test_i18n.py -q
+
       - name: Build GitHub Pages dashboard
         run: python scripts/build_dashboard.py
 
