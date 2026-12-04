@@ -48,6 +48,17 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/pages") || code="curl-failed"
           echo "GET /repos/${{ github.repository }}/pages -> HTTP ${code}"
+          if [ "$code" != "200" ]; then
+            echo "=============================================================="
+            echo " GitHub Pages is not enabled for this repository."
+            echo " One-time fix (repository owner only, cannot be automated):"
+            echo "   1. Open  https://github.com/${{ github.repository }}/settings/pages"
+            echo "   2. Under 'Build and deployment' -> 'Source' choose"
+            echo "      'GitHub Actions' and press Save"
+            echo "   3. Come back here and press 'Re-run jobs' (top right),"
+            echo "      or push any change under docs/"
+            echo "=============================================================="
+          fi
           if [ "$code" = "200" ]; then
             echo "Pages site present — deploying."
             exit 0
@@ -66,7 +77,7 @@ jobs:
             echo "administration rights that \`GITHUB_TOKEN\` can never hold (actions/configure-pages#40)."
             echo "The workflow token received HTTP ${code} on \`GET /pages\`."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error title=GitHub Pages not enabled::One-time owner action required — Settings → Pages → Source: GitHub Actions (full steps in the job summary). Workflow token got HTTP ${code} on GET /pages."
+          echo "::error title=GitHub Pages not enabled::One-time owner action required — open https://github.com/${{ github.repository }}/settings/pages and set Source: GitHub Actions (full steps in the job summary). Workflow token got HTTP ${code} on GET /pages."
           exit 1
 
       - name: Setup Pages
