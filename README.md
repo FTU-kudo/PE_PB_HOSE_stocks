@@ -165,8 +165,18 @@ writer). The first mismatching tickers' overlap ratios are committed to
 `data/monitor/daily_status.json` (`adjusted_samples`), so any restatement is diagnosable
 from the repo without reading logs: `min=0` means only some overlap dates moved (a split
 or bonus-share date inside the window), a constant shift means a re-adjusted series, and
-a ~1000x ratio is a unit/precision anomaly — that ticker fails loudly and its stored rows
-are kept rather than re-downloaded into a corrupted regime.
+`stored_nonpositive=N` marks legacy 0-VND placeholders from the pre-migration vnstock store.
+Legacy non-positive rows and provably corrupt stored series (an internal >20x overnight jump
+such as VPG's `1,000 → 990,000` unit flip, or a stored close that contradicts the price board's
+full-VND `RefP` while the fresh history matches it) are automatically repaired by one full
+re-download. A ~1000x mismatch is refused only when the stored series is clean and agrees with
+`RefP` — i.e. the *fresh* feed flipped units — so good history is never overwritten by a bad feed.
+
+**Statement vendor errors:** `error_code 1005` ("Financial report not found") is empty history,
+not a failure. When an older 5-quarter window fails with a vendor SQL error (`error_code 5001`,
+`pyodbc.IntegrityError` on 2021Q3/2022Q4 for ~20 tickers), `walk_back` keeps all newer quarters
+already downloaded instead of failing the whole stock. Partial fundamentals/backfill runs still
+commit every file that succeeded before marking the workflow run red.
 
 **Financial-sector statements:** banks, securities and insurance companies build their
 KQKD/CDKT differently from non-financial firms — banks use the Circular-49 balance sheet
@@ -248,22 +258,44 @@ The data endpoints are public: **no API key, no GitHub secrets, no `.env` file.*
 If a data-vendor API-key secret from the previous setup still exists under *Settings →
 Secrets and variables → Actions*, it can be deleted.
 
-### 3 — Enable GitHub Pages
+### 3 — Publish the dashboard (GitHub Pages and/or Vercel)
 
+**Option A — GitHub Pages (built in):**
 **Settings → Pages → Source: GitHub Actions**
 *(We use a custom workflow `.github/workflows/deploy_pages.yml` with a 30-minute timeout instead of the default branch deploy).*
 
-### 4 — First manual run (in order)
+**Option B — Vercel (already connected to this repo):**
+The Vercel project `kudos2/pe-pb-hose-stocks` already deploys `main` automatically from the
+prebuilt static `docs/` folder (no `vercel.json` is used, so Vercel dashboard settings stay the
+single source of truth). Every daily P/E & P/B push to `main` updates both GitHub Pages and Vercel.
+If you ever re-create the Vercel project: Framework Preset = **Other**, **Root Directory = `docs`**
+(or Root Directory = repo root with Build Command empty and Output Directory = `docs`), no
+environment variables. Do not add a root `vercel.json` with a `buildCommand` on top of dashboard
+output overrides — Vercel rejects that combination.
 
-```
-Actions → 🔄 Fundamentals Refresh → Run workflow   (first run downloads full statement history for ~1500 tickers; allow ~2–4 h)
-Actions → 📊 Daily P/E & P/B Update      → Run workflow   (wait ~3 min)
-```
+### 4 — Manual runs (which workflow updates Vercel, and in what order)
 
-Optionally run **🧹 Backfill History** (`backfill_history.yml`) once to rebuild the full
-5-year price history after a source change.
+There is **no separate Vercel workflow**: any workflow that pushes updated `docs/` to `main`
+triggers both GitHub Pages and Vercel automatically (~30–60 s after the push).
 
-After step 4, `docs/index.html` is replaced by the live dashboard.
+1. **Fast daily refresh (~2–5 min)** — latest closes + P/E & P/B from cached fundamentals:
+   `Actions → 📊 Daily P/E & P/B Update → Run workflow` on `main` (leave `force_run = false`;
+   set `true` only to force-rebuild the current session and `docs/`).
+2. **Fresh statements + P/E & P/B (first run ~1–4 h, later runs minutes)**:
+   `Actions → 🔄 Fundamentals Refresh → Run workflow` on `main`
+   (`mode = incremental`, `publish_dashboard = true`). The first run on an empty
+   `data/statements/` folder automatically walks full history. With `publish_dashboard = true`
+   (default) it then syncs closes, recomputes P/E & P/B — including on weekends/holidays when
+   there is no new price bar but `fundamentals.parquet` changed — updates index scopes, builds
+   `docs/`, and pushes once. Set `publish_dashboard = false` only when testing with `symbols`/`limit`.
+3. **Full 5-year point-in-time history rebuild (optional, once after a big statement refresh)**:
+   `Actions → 📜 Rebuild price history → Run workflow` on `main`. Re-downloads 5y OHLCV,
+   recomputes no-look-ahead sector & index-scope history from stored statements, builds `docs/`,
+   and pushes.
+
+Run them one at a time (they share the `market-data-update` concurrency lock, so a second run
+queues safely behind the first). Note: `daily_compute.py` always publishes the full HOSE universe;
+`symbols`/`limit` only restrict which tickers' statements are re-fetched.
 From Monday onward everything runs on schedule automatically.
 
 ---
@@ -293,9 +325,10 @@ python scripts/backfill_5y_history.py --start 2024-01-01 # narrower window
 python scripts/recompute_point_in_time_history.py        # strict no-look-ahead restatement
 ```
 
-Each job writes a status file to `data/monitor/` (`daily_status.json`,
-`fundamentals_status.json`, `backfill_status.json`, `point_in_time_status.json`) which is
-committed by the workflow for observability.
+Each job writes a status file to `data/monitor/` (`probe_status.json`, `daily_status.json`,
+`fundamentals_status.json`, `index_status.json`, `backfill_status.json`, `point_in_time_status.json`)
+which is committed by the workflow — even when a probe or collector step fails — so every run is
+diagnosable from the repo and the job summary alone.
 
 ---
 

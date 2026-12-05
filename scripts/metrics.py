@@ -17,16 +17,64 @@ dashboard's "exclude group" view exact. Medians are not additive and are stored 
 """
 from __future__ import annotations
 
+from functools import lru_cache
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
 from scripts import config as C
+from scripts.classification import load_classification
 
 SECTOR_AGG_COLS = ["date", "group", "count", "valid_pe", "valid_pb",
                    "median_pe", "median_pb", "mean_pe", "mean_pb",
                    "weighted_pe", "weighted_pb",
                    "sum_pe_mc", "sum_pe_ern", "sum_pb_mc", "sum_pb_bv",
                    "p25_pe", "p75_pe", "p25_pb", "p75_pb"]
+
+
+def _mtime(path) -> float:
+    try:
+        return Path(path).stat().st_mtime
+    except OSError:
+        return -1.0
+
+
+@lru_cache(maxsize=16)
+def _icb_lookup(icb_path: str, icb_mtime: float, flat_path: str, flat_mtime: float) -> dict[str, dict[str, str]]:
+    """Cached symbol -> ICB classification. Keyed by path + mtime so monkeypatched/updated CSVs reload."""
+    cls = load_classification(icb_path=icb_path, flat_path=flat_path)
+    return {str(r["symbol"]): {"sector": r["sector"], "industry": r["industry"], "group": r["group"]}
+            for r in cls.to_dict("records")}
+
+
+def fill_unknown_classification(df: pd.DataFrame) -> pd.DataFrame:
+    """Backfill missing/blank/'Unknown' sector, industry, group from the repo's ICB dump (in place).
+
+    A stock with no row in fundamentals.parquet (new listing, missing/empty statements) used to get
+    'Unknown' for all three columns even when industry.csv knew its sector (GDA, BMJ, HIO).
+    Explicit non-Unknown values already on the frame are preserved; Vingroup override stays last.
+    """
+    icb_p, flat_p = str(C.ICB_FILE), str(C.FLAT_INDUSTRY_FILE)
+    lookup = _icb_lookup(icb_p, _mtime(icb_p), flat_p, _mtime(flat_p))
+    tickers = df["ticker"].astype(str)
+    for col in ("sector", "industry", "group"):
+        if col not in df.columns:
+            df[col] = np.nan
+        cur = df[col].where(df[col].notna(), "")
+        cur = cur.astype(str).str.strip()
+        missing = cur.eq("") | cur.eq(C.UNCLASSIFIED) | cur.str.lower().eq("nan")
+        if lookup and missing.any():
+            miss_t = tickers[missing]
+            uniq = {t: lookup.get(t) or {} for t in miss_t.unique()}
+            fallback = miss_t.map(lambda t: uniq[t].get(col) or "").reindex(df.index).fillna("")
+            if col == "group":
+                sec_fb = miss_t.map(lambda t: uniq[t].get("sector") or "").reindex(df.index).fillna("")
+                fallback = fallback.where(fallback.ne(""), sec_fb)
+            cur = cur.where(~missing | fallback.eq(""), fallback)
+        df[col] = cur.mask(cur.eq(""), C.UNCLASSIFIED)
+    df.loc[df["ticker"].isin(C.VINGROUP_TICKERS), "group"] = C.VINGROUP_GROUP
+    return df
 
 
 def apply_guardrails(df: pd.DataFrame) -> pd.DataFrame:
@@ -56,10 +104,7 @@ def attach_fundamentals(rows: pd.DataFrame, fund: pd.DataFrame) -> pd.DataFrame:
 
     for col in ("eps_ttm", "bvps", "shares", "sector", "industry", "group"):
         out[col] = fund[col].reindex(out["ticker"]).values if col in fund.columns else np.nan
-    for col in ("sector", "industry", "group"):
-        out[col] = out[col].fillna(C.UNCLASSIFIED).astype(str)
-    mask_vin = out["ticker"].isin(C.VINGROUP_TICKERS)
-    out.loc[mask_vin, "group"] = C.VINGROUP_GROUP
+    fill_unknown_classification(out)
 
     close = pd.to_numeric(out["close"], errors="coerce")
     eps = pd.to_numeric(out["eps_ttm"], errors="coerce")
@@ -68,12 +113,14 @@ def attach_fundamentals(rows: pd.DataFrame, fund: pd.DataFrame) -> pd.DataFrame:
     out["pb"] = np.where(bvps > 0, close / bvps, np.nan)
 
     if "published" in fund.columns:                      # stop feeding ratios from ancient filings
-        pub = pd.to_datetime(fund["published"], errors="coerce").reindex(out["ticker"].to_numpy())
-        pub = pub.reset_index(drop=True)
-        age = (pd.to_datetime(out["date"]) - pub).dt.days
-        stale = age > C.MAX_FILING_AGE_DAYS              # NaN age (unknown filing date) -> False
-        out.loc[stale.fillna(False), "pe"] = np.nan
-        out.loc[stale.fillna(False), "pb"] = np.nan
+        # Positional numpy math: subtracting two Series with different indexes (e.g. a filtered
+        # ticker frame vs reset_index) silently aligns on labels and blanks the wrong rows.
+        pub_vals = pd.to_datetime(fund["published"], errors="coerce").reindex(out["ticker"].to_numpy()).to_numpy()
+        date_vals = pd.to_datetime(out["date"]).to_numpy()
+        age = (date_vals - pub_vals) / np.timedelta64(1, "D")
+        stale = np.where(np.isnan(age), False, age > C.MAX_FILING_AGE_DAYS)   # unknown filing date -> False
+        out.loc[stale, "pe"] = np.nan
+        out.loc[stale, "pb"] = np.nan
 
     out = apply_guardrails(out)
     for col in ("date", "ticker", "close", "pe", "pb", "sector", "industry", "group", "shares", "eps_ttm", "bvps"):
@@ -130,7 +177,10 @@ def aggregate_snapshot(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame(columns=SECTOR_AGG_COLS)
     d = df.copy()
-    d["date"] = pd.to_datetime(d["date"]).dt.date
+    # Keep datetime64 (midnight Timestamps), NOT .dt.date: parquet round-trips return Timestamps,
+    # and concatenating Timestamp rows with datetime.date rows yields an object column whose
+    # sort_values() raises "TypeError: Cannot compare Timestamp with datetime.date" (2026-12-04 crash).
+    d["date"] = pd.to_datetime(d["date"]).dt.normalize()
     rows = []
     for dt, dt_df in d.groupby("date", sort=True):
         rows.append(_agg_row("VN-Index", dt_df, dt))

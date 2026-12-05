@@ -21,6 +21,7 @@ from datetime import date, timedelta
 from scripts import config as C
 from scripts.fundamentals_api import FundamentalsClient, expected_latest_quarter, parse_report
 from scripts.field_map import pick
+from scripts.store import utc_now_iso, write_if_changed
 from scripts.yuanta_api import YuantaClient, history_end_epoch, now_vn
 
 
@@ -49,12 +50,16 @@ def main(argv: list[str] | None = None) -> int:
         ("history VIC", lambda: (lambda b: f"{len(b)} bars, last: {b[-1]['date']} c={b[-1]['c']}" if b else "no bars")(
              c.history("VIC", date(2024, 1, 1)))),
     ]
+    checks: list[dict] = []
     for name, fn in steps:
         try:
-            print(f"OK   {name}: {fn()}")
+            detail = str(fn())
+            print(f"OK   {name}: {detail}")
+            checks.append({"step": name, "status": "ok", "detail": detail[:400]})
         except Exception as e:  # noqa: BLE001 - diagnostic tool
             ok = False
             print(f"FAIL {name}: {e}")
+            checks.append({"step": name, "status": "fail", "error": str(e)[:400]})
 
     # statement API + the two fields valuation actually needs
     try:
@@ -64,7 +69,11 @@ def main(argv: list[str] | None = None) -> int:
             rows = parse_report(resp, rtype)
             cur = [r for r in rows if (r["year"], r["term"]) == (y, q)]
             hits = {f: pick(cur, f) for f in fields}
-            print(f"OK   report {rtype} VCB {y}Q{q}: {len(rows)} rows, {len(cur)} in latest period")
+            detail = f"{len(rows)} rows, {len(cur)} in latest period"
+            print(f"OK   report {rtype} VCB {y}Q{q}: {detail}")
+            checks.append({"step": f"report {rtype} VCB {y}Q{q}", "status": "ok", "detail": detail,
+                           "host": getattr(fc, "_fin_url", None),
+                           "fields": {f: {"value": v, "source": src} for f, (v, src) in hits.items()}})
             for f, (v, src) in hits.items():
                 print(f"     {f}: {v} <- {src}")
                 if v is None:
@@ -72,9 +81,18 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001 - diagnostic tool
         if args.core:
             print(f"WARNING report VCB {y}Q{q} unreachable — statement API not needed by this job: {e}")
+            checks.append({"step": f"report VCB {y}Q{q}", "status": "warning", "error": str(e)[:400]})
         else:
             ok = False
             print(f"FAIL report VCB {y}Q{q}: {e}")
+            checks.append({"step": f"report VCB {y}Q{q}", "status": "fail", "error": str(e)[:400]})
+
+    # Committed diagnostics: even when probe aborts a workflow before any collector runs,
+    # data/monitor/probe_status.json records exactly which endpoint failed and why.
+    C.MONITOR_DIR.mkdir(parents=True, exist_ok=True)
+    write_if_changed(C.MONITOR_DIR / "probe_status.json", {
+        "updated_at": utc_now_iso(), "mode": "core" if args.core else "strict",
+        "ok": ok, "statement_host": getattr(locals().get("fc"), "_fin_url", None), "checks": checks})
     return 0 if ok else 1
 
 

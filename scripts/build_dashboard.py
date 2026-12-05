@@ -63,6 +63,7 @@ SECTOR_TRANSLATION = {
     'Hàng cá nhân & Gia dụng': 'Personal & Household Goods',
     'Thực phẩm và đồ uống': 'Food & Beverage',
     'Truyền thông': 'Telecommunications & Media',
+    'Viễn thông': 'Telecommunications',
     'Tài nguyên Cơ bản': 'Basic Resources',
     'Xây dựng và Vật liệu': 'Construction & Materials',
     'Y tế': 'Health Care',
@@ -135,7 +136,35 @@ INDUSTRY_TRANSLATION = {
     'Xây dựng': 'Construction',
     'Đồ chơi': 'Toys',
     'Đồ gia dụng một lần': 'Disposable Household Goods',
-    'Đồ uống & giải khát': 'Beverages'
+    'Đồ uống & giải khát': 'Beverages',
+    # --- remaining ICB level-3/4 industries across all exchanges (HSX/HNX/UPCOM) ---
+    'Chất thải & Môi trường': 'Waste & Environmental Services',
+    'Công nghệ sinh học': 'Biotechnology',
+    'Dụng cụ y tế': 'Medical Supplies',
+    'Giầy dép': 'Footwear',
+    'Khai thác Than': 'Coal Mining',
+    'Khai thác vàng': 'Gold Mining',
+    'Kim Loại màu': 'Nonferrous Metals',
+    'Nhà cung cấp thiết bị': 'Industrial Suppliers',
+    'Nhà hàng và quán bar': 'Restaurants & Bars',
+    'Nhôm': 'Aluminum',
+    'OTHER': 'Other',
+    'Phần cứng': 'Computer Hardware',
+    'Phụ tùng ô tô': 'Auto Parts',
+    'Quản lý tài sản': 'Asset Management',
+    'Quỹ đầu tư': 'Investment Funds',
+    'Tiện ích khác': 'Other Utilities',
+    'Tài chính đặc biệt': 'Specialty Finance',
+    'Tái bảo hiểm': 'Reinsurance',
+    'Vang & Rượu mạnh': 'Distillers & Vintners',
+    'Viễn thông cố định': 'Fixed Line Telecommunications',
+    'Viễn thông di động': 'Mobile Telecommunications',
+    'Xe tải & Đóng tàu': 'Commercial Vehicles & Shipbuilding',
+    'Điện tử tiêu dùng': 'Consumer Electronics',
+    'Đào tạo & Việc làm': 'Education & Employment Services',
+    'Đường sắt': 'Rail Transportation',
+    'Đồ gia dụng lâu bền': 'Durable Household Products',
+    'Unknown': 'Unknown'
 }
 
 UI_STR = {
@@ -407,9 +436,22 @@ def build_index_payload(ixh):
 
 def translate_df(df, lang):
     if lang == "en":
-        if "group" in df.columns: df["group"] = df["group"].map(lambda x: SECTOR_TRANSLATION.get(x, x))
-        if "sector" in df.columns: df["sector"] = df["sector"].map(lambda x: SECTOR_TRANSLATION.get(x, x))
-        if "industry" in df.columns: df["industry"] = df["industry"].map(lambda x: INDUSTRY_TRANSLATION.get(x, x))
+        missing = {}
+        # Pre-migration history stored sector-level names in `industry`; accept those too,
+        # while an explicit INDUSTRY_TRANSLATION entry always wins.
+        industry_table = {**SECTOR_TRANSLATION, **INDUSTRY_TRANSLATION}
+        for col, table in (("group", SECTOR_TRANSLATION), ("sector", SECTOR_TRANSLATION),
+                           ("industry", industry_table)):
+            if col not in df.columns:
+                continue
+            df[col] = df[col].map(lambda x: table.get(x, x))
+            # Last line of defense: never publish raw Vietnamese labels on the English page.
+            vals = df[col].dropna().astype(str)
+            bad = sorted(v for v in vals.unique() if v and not v.isascii())
+            if bad:
+                missing[col] = bad
+        if missing:
+            raise ValueError(f"Untranslated non-ASCII labels on EN dashboard — add to translation dicts: {missing}")
     return df
 
 

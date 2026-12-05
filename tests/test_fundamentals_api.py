@@ -112,3 +112,59 @@ def test_report_raises_when_every_host_is_dead():
         probe.report("VCB", "KQKD", 2026, 3)
     assert len(probe.calls) == 2
 
+
+class _PayloadProbe(FundamentalsClient):
+    def __init__(self, payloads):
+        super().__init__()
+        self.payloads = list(payloads)
+        self.calls = []
+
+    def _get(self, url, params=None):
+        self.calls.append(url)
+        return self.payloads.pop(0)
+
+
+def test_report_not_found_error_1005_is_empty_history_not_failure():
+    c = _PayloadProbe([{"success": False, "response": None,
+                        "error": {"error_code": 1005, "message": "Financial report not found"}}])
+    assert c.report("AVG", "KQKD", 2026, 3) == {}
+    assert len(c.calls) == 1                          # definitive empty: second host not needed
+
+
+def test_unpinned_success_false_tries_second_host_once():
+    c = _PayloadProbe([{"success": False, "response": None, "error": {"error_code": 4040}},
+                       {"success": True, "response": {"ok": 1}}])
+    assert c.report("VCB", "KQKD", 2026, 3) == {"ok": 1}
+    assert len(c.calls) == 2 and c.calls[1].startswith("https://ysradarapi.")
+
+
+def test_walk_back_keeps_newer_quarters_when_vendor_sql_error_hits_old_batch():
+    """Observed on ~20 tickers: 2021Q3 / 2022Q4 return error_code 5001 (pyodbc.IntegrityError).
+    Newer quarters already fetched must survive instead of failing the whole stock."""
+    base = FakeStatementClient(last=(2026, 3))
+
+    class FlakyOldQuarter:
+        def __init__(self):
+            self.calls = 0
+
+        def report(self, stock, rtype, y, q):
+            self.calls += 1
+            if (y, q) <= (2025, 2):                  # second window explodes on the older anchor
+                raise YuantaAPIError("error_code 5001: pyodbc.IntegrityError 23000")
+            return base.report(stock, rtype, y, q)
+
+    c = FlakyOldQuarter()
+    rows = walk_back(c, "ASG", "KQKD", (2026, 3), floor_year=2014, max_batches=16)
+    periods = sorted({(r["year"], r["term"]) for r in rows})
+    assert periods == [(2025, 3), (2025, 4), (2026, 1), (2026, 2), (2026, 3)]
+    assert c.calls == 2                              # stopped at the broken older batch
+
+
+def test_walk_back_raises_when_first_batch_fails():
+    class DeadFirst:
+        def report(self, *a, **k):
+            raise YuantaAPIError("connect timeout")
+
+    with pytest.raises(YuantaAPIError):
+        walk_back(DeadFirst(), "VCB", "KQKD", (2026, 3))
+

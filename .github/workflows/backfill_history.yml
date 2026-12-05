@@ -47,15 +47,33 @@ jobs:
         run: python -m pytest tests -q
 
       - name: Rebuild history
+        id: backfill
+        continue-on-error: true   # exit 1 = partial failures: still rebuild PIT ratios & commit what worked
         run: |
           ARGS=""
           if [ -n "${{ inputs.start }}" ]; then ARGS="$ARGS --start ${{ inputs.start }}"; fi
           if [ -n "${{ inputs.workers }}" ]; then ARGS="$ARGS --workers ${{ inputs.workers }}"; fi
           echo "Running: python scripts/backfill_5y_history.py $ARGS"
+          set +e
           python scripts/backfill_5y_history.py $ARGS
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
 
       - name: Point-in-time ratios from stored statements
         run: python scripts/recompute_point_in_time_history.py
+
+      - name: Update index-scope valuations
+        run: |
+          # Recompute index_history.parquet from the point-in-time ticker history too, so the
+          # Index Valuation dropdown matches sector_history instead of keeping flat-filing ratios.
+          if ! python scripts/index_scope.py; then
+            echo "::warning::index_scope.py failed - index_history.parquet keeps its previous state"
+          fi
+
+      - name: Validate translations on fresh data
+        run: python -m pytest tests/test_i18n.py -q
 
       - name: Build GitHub Pages dashboard
         run: python scripts/build_dashboard.py
@@ -70,11 +88,14 @@ jobs:
           else
             DATE=$(date -u '+%Y-%m-%d')
             git commit -m "📜 History rebuild ${DATE}"
+            PUSHED=0
             for i in 1 2 3; do
-              git pull --rebase origin main && git push origin main && break
+              if git pull --rebase --autostash origin main && git push origin HEAD:main; then PUSHED=1; break; fi
+              git rebase --abort 2>/dev/null || true
               echo "Push attempt $i failed. Waiting 10s..."
               sleep 10
             done
+            [ "$PUSHED" = "1" ] || { echo "::error::history commit created but not pushed after 3 attempts"; exit 1; }
           fi
 
       - name: Write job summary
@@ -93,3 +114,9 @@ jobs:
               fi
             done
           } >> $GITHUB_STEP_SUMMARY
+
+      - name: Fail if backfill had partial failures
+        if: steps.backfill.outputs.rc != '0' && steps.backfill.outputs.rc != ''
+        run: |
+          echo "::error::History rebuild had partial failures (rc=${{ steps.backfill.outputs.rc }}) — see data/monitor/backfill_status.json"
+          exit 1

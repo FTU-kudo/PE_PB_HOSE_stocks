@@ -26,6 +26,10 @@ on:
         description: 'Optional exchange codes (default HSX,HNX,UPCOM)'
         required: false
         default: ''
+      publish_dashboard:
+        description: 'Also sync closes, recompute P/E & P/B + index scopes, and publish docs/ (auto-deploys Vercel)'
+        required: false
+        default: 'true'
 
 concurrency:
   group: market-data-update
@@ -63,9 +67,14 @@ jobs:
         run: python -m pytest tests -q
 
       - name: Probe data source
+        id: probe
+        continue-on-error: true   # commit data/monitor/probe_status.json even when the API is down
         run: python -m scripts.probe
 
       - name: Fetch fundamentals
+        id: fetch
+        if: steps.probe.outcome == 'success'
+        continue-on-error: true   # exit 1 = partial failures: still commit everything that succeeded
         run: |
           ARGS=""
           case "${{ inputs.mode }}" in
@@ -77,24 +86,74 @@ jobs:
           if [ -n "${{ inputs.limit }}" ] && [ "${{ inputs.limit }}" != "0" ]; then ARGS="$ARGS --limit ${{ inputs.limit }}"; fi
           if [ -n "${{ inputs.exchanges }}" ]; then ARGS="$ARGS --exchanges ${{ inputs.exchanges }}"; fi
           echo "Running: python scripts/fetch_fundamentals.py $ARGS"
+          set +e
           python scripts/fetch_fundamentals.py $ARGS
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
+      - name: Recompute P/E, P/B & build dashboard
+        id: publish
+        if: inputs.publish_dashboard == 'true' && steps.probe.outcome == 'success' && (steps.fetch.outcome == 'success' || steps.fetch.outputs.rc == '1')
+        continue-on-error: true
+        run: |
+          # Default to failure so ANY error below (daily_compute, i18n gate, build_dashboard) trips
+          # the final fail-step even though this step has continue-on-error: true.
+          echo "rc=1" >> "$GITHUB_OUTPUT"
+          set +e
+          python scripts/daily_compute.py
+          rc=$?
+          set -e
+          if [ "$rc" != "0" ]; then
+            echo "rc=$rc" >> "$GITHUB_OUTPUT"
+            echo "::warning::daily_compute exited $rc — keeping previous docs/ build"
+            exit "$rc"
+          fi
+          # Only rebuild index scopes + docs/ when prices or ratios actually changed; otherwise a
+          # quiet evening run would push a timestamp-only docs/ change and redeploy Vercel for nothing.
+          if [ -z "$(git status --porcelain -- data/ticker_history.parquet data/sector_history.parquet)" ]; then
+            echo "No price or ratio changes — dashboard already up to date."
+            echo "rc=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! python scripts/index_scope.py --refresh-constituents; then
+            echo "::warning::index_scope.py failed — index dropdown keeps its previous data"
+          fi
+          python -m pytest tests/test_i18n.py -q
+          python scripts/build_dashboard.py
+          echo "rc=0" >> "$GITHUB_OUTPUT"
+          echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push statements + fundamentals
+        if: always()
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name  "github-actions[bot]"
-          git add data/statements data/fundamentals data/fundamentals.parquet data/monitor
+          RC="${{ steps.fetch.outputs.rc }}"
+          if [ "${{ steps.fetch.outcome }}" = "success" ] || [ "$RC" = "1" ]; then
+            git add data/
+            if [ "${{ steps.publish.outputs.built }}" = "true" ]; then git add docs/; fi
+            MSG="🔄 Fundamentals refresh"
+          else
+            # Probe failed or nothing usable: commit diagnostics only, never a half-built parquet.
+            git add data/monitor/ 2>/dev/null || true
+            MSG="🩺 fundamentals diagnostics (probe: ${{ steps.probe.outcome }}, rc: ${RC:-none})"
+          fi
           if git diff --staged --quiet; then
             echo "No changes in fundamentals."
           else
             DATE=$(date -u '+%Y-%m-%d')
             COUNT=$(python -c "import pandas as pd; print(len(pd.read_parquet('data/fundamentals.parquet')))" 2>/dev/null || echo "?")
-            git commit -m "🔄 Fundamentals refresh ${DATE} (${COUNT} tickers)"
+            git commit -m "${MSG} ${DATE} (${COUNT} tickers)"
+            PUSHED=0
             for i in 1 2 3; do
-              git pull --rebase origin main && git push origin main && break
+              if git pull --rebase --autostash origin main && git push origin HEAD:main; then PUSHED=1; break; fi
+              git rebase --abort 2>/dev/null || true
               echo "Push attempt $i failed. Waiting 10s..."
               sleep 10
             done
+            [ "$PUSHED" = "1" ] || { echo "::error::fundamentals commit created but not pushed after 3 attempts"; exit 1; }
           fi
 
       - name: Write job summary
@@ -111,4 +170,28 @@ jobs:
               echo ''
               echo '```'
             fi
+            if [ -f data/monitor/probe_status.json ]; then
+              echo "<details><summary>Probe status</summary>"
+              echo ''
+              echo '```json'
+              cat data/monitor/probe_status.json
+              echo ''
+              echo '```'
+              echo "</details>"
+            fi
+            if [ "${{ steps.publish.outputs.built }}" = "true" ] && [ -f data/monitor/daily_status.json ]; then
+              echo "<details><summary>Published P/E &amp; P/B snapshot</summary>"
+              echo ''
+              echo '```json'
+              cat data/monitor/daily_status.json
+              echo ''
+              echo '```'
+              echo "</details>"
+            fi
           } >> $GITHUB_STEP_SUMMARY
+
+      - name: Fail if probe or collection had errors
+        if: steps.probe.outcome == 'failure' || (steps.fetch.outcome == 'failure' && steps.fetch.outputs.rc != '1') || steps.fetch.outputs.rc == '1' || (steps.publish.outcome == 'failure' && steps.publish.outputs.rc != '0')
+        run: |
+          echo "::error::Fundamentals refresh did not finish cleanly (probe=${{ steps.probe.outcome }}, fetch_rc=${{ steps.fetch.outputs.rc }}, publish_rc=${{ steps.publish.outputs.rc }}) — successful files were committed; see data/monitor/."
+          exit 1

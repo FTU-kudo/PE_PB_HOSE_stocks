@@ -27,7 +27,7 @@ class FakeStatementsDown:
         raise RuntimeError("ConnectTimeoutError: ysradarapi timed out")
 
 
-def test_statements_outage_is_fatal_in_strict_mode(monkeypatch, capsys):
+def test_statements_outage_is_fatal_in_strict_mode(data_dir, monkeypatch, capsys):
     monkeypatch.setattr(probe, "YuantaClient", FakeCore)
     monkeypatch.setattr(probe, "FundamentalsClient", FakeStatementsDown)
     assert probe.main([]) == 1
@@ -35,7 +35,7 @@ def test_statements_outage_is_fatal_in_strict_mode(monkeypatch, capsys):
     assert "FAIL report VCB" in out
 
 
-def test_statements_outage_is_only_a_warning_with_core(monkeypatch, capsys):
+def test_statements_outage_is_only_a_warning_with_core(data_dir, monkeypatch, capsys):
     monkeypatch.setattr(probe, "YuantaClient", FakeCore)
     monkeypatch.setattr(probe, "FundamentalsClient", FakeStatementsDown)
     assert probe.main(["--core"]) == 0
@@ -44,7 +44,7 @@ def test_statements_outage_is_only_a_warning_with_core(monkeypatch, capsys):
     assert "OK   list_stock_info index_code=VNFIN" in out     # core steps still exercised
 
 
-def test_core_failure_is_fatal_even_with_core(monkeypatch, capsys):
+def test_core_failure_is_fatal_even_with_core(data_dir, monkeypatch, capsys):
     monkeypatch.setattr(probe, "YuantaClient", FakeCoreDown)
     monkeypatch.setattr(probe, "FundamentalsClient", FakeStatementsDown)
     assert probe.main(["--core"]) == 1

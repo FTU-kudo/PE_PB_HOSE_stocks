@@ -63,8 +63,14 @@ jobs:
           FORCE=""
           if [ "${{ inputs.force_run }}" = "true" ]; then FORCE="--force"; fi
           python scripts/daily_compute.py $FORCE
+          if [ -n "$(git status --porcelain -- data/ticker_history.parquet data/sector_history.parquet)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Update index-scope valuations
+        if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
         run: |
           # Membership comes from the API per scope; failures keep stored members.
           # Non-fatal on purpose: a stale index lens must not red the core snapshot.
@@ -73,7 +79,12 @@ jobs:
             echo "⚠️ Index-scope update failed; the dropdown will show the previous run's data." >> $GITHUB_STEP_SUMMARY
           fi
 
+      - name: Validate translations on fresh data
+        if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
+        run: python -m pytest tests/test_i18n.py -q
+
       - name: Build GitHub Pages dashboard
+        if: steps.compute.outputs.changed == 'true' || inputs.force_run == 'true'
         run: python scripts/build_dashboard.py
 
       - name: Commit and push data + dashboard
@@ -86,7 +97,10 @@ jobs:
           git config --local user.name  "github-actions[bot]"
           OUT="${{ steps.compute.outcome }}"
           if [ "$OUT" = "success" ]; then
-            git add data/ docs/
+            git add data/
+            if [ "${{ steps.compute.outputs.changed }}" = "true" ] || [ "${{ inputs.force_run }}" = "true" ]; then
+              git add docs/
+            fi
             MSG="📊 P/E P/B daily update"
           else
             git add data/monitor/ 2>/dev/null || true
@@ -102,7 +116,10 @@ jobs:
             git commit -m "${MSG} ${SESSION}"
             PUSHED=0
             for i in 1 2 3; do
-              if git pull --rebase origin main && git push origin main; then PUSHED=1; break; fi
+              # --autostash: an unstaged file left by an earlier step must never block the rebase
+              # (run #136 died here). HEAD:main works from actions/checkout's detached HEAD too.
+              if git pull --rebase --autostash origin main && git push origin HEAD:main; then PUSHED=1; break; fi
+              git rebase --abort 2>/dev/null || true
               echo "Push attempt $i failed. Waiting 10s..."
               sleep 10
             done
@@ -129,6 +146,15 @@ jobs:
               cat data/monitor/index_status.json
               echo ''
               echo '```'
+            fi
+            if [ -f data/monitor/probe_status.json ]; then
+              echo "<details><summary>Probe status</summary>"
+              echo ''
+              echo '```json'
+              cat data/monitor/probe_status.json
+              echo ''
+              echo '```'
+              echo "</details>"
             fi
             LATEST=$(ls -t data/daily/pe_pb_*.csv 2>/dev/null | head -1)
             if [ -n "$LATEST" ]; then
