@@ -1,14 +1,21 @@
 {
   "market": {
     "date": "2026-12-04",
-    "update_time": "2026-12-04T18:37:06.231039+00:00",
+    "update_time": "2026-12-05T23:11:21.304742+07:00",
     "median_pe": 8.86,
     "median_pb": 0.91,
     "weighted_pe": 9.99,
     "weighted_pb": 1.73,
     "total": 412,
     "valid_pe": 372,
-    "valid_pb": 410
+    "valid_pb": 410,
+    "delta": {
+      "date": "2026-12-03",
+      "weighted_pe": 0.06,
+      "median_pe": 0.07,
+      "weighted_pb": 0.01,
+      "median_pb": 0.01
+    }
   },
   "vingroup": [
     {
