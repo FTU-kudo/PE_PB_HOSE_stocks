@@ -1,14 +1,21 @@
 {
   "market": {
     "date": "2026-11-06",
-    "update_time": "2026-12-04T06:04:07.499507+00:00",
+    "update_time": "2026-12-05T23:09:56.222474+07:00",
     "median_pe": 10.8,
     "median_pb": 0.85,
     "weighted_pe": 11.85,
     "weighted_pb": 1.63,
     "total": 407,
     "valid_pe": 336,
-    "valid_pb": 366
+    "valid_pb": 366,
+    "delta": {
+      "date": "2026-11-05",
+      "weighted_pe": -0.15,
+      "median_pe": 0.14,
+      "weighted_pb": -0.02,
+      "median_pb": -0.01
+    }
   },
   "vingroup": [
     {
@@ -305037,5 +305044,6 @@
       "group": "Basic Resources",
       "shares": 61435604.0
     }
-  ]
+  ],
+  "indexes": null
 }

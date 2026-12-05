@@ -201,17 +201,35 @@ Values are set to `NaN`, not capped, so sector medians are never skewed by outli
 
 | Section | Description |
 |---------|-------------|
-| **Market summary** | HOSE-wide median PE, median PB, valid-count cards |
-| **Vingroup Ecosystem** | VIC · VHM · VRE · VPL individual close / PE / PB |
-| **Sector P/E bar chart** | Horizontal bars, colour-coded green→blue→yellow→red |
-| **Sector P/B bar chart** | Same layout, purple palette |
-| **30-day P/E trend** | Line chart for top 8 sectors by stock count |
-| **Index valuation** | Dropdown over 22 index scopes (HOSE, VN30, VN100, …): weighted & median P/E, P/B, member count, 1-year trend |
-| **All HOSE stocks** | Sortable / filterable DataTable — ~400 rows, 7 columns |
+| **Market summary** | HOSE weighted/median P/E & P/B with a change badge vs the previous stored session |
+| **Index valuation** | Dropdown over 22 index scopes (HOSE, VN30, VN100, …): weighted & median P/E/P/B, member count, p25–p75, trend |
+| **Vingroup Ecosystem** | VIC · VHM · VRE · VPL individual close / P/E / P/B |
+| **Market Valuation** | VN-Index weighted P/E & P/B, plus "excluded" variants after removing chosen sectors |
+| **Sector bars** | Weighted and median P/E & P/B, horizontal, colour-coded |
+| **Sector Trend** | Weighted/median P/E & P/B per sector over 5Y/3Y/1Y/YTD/3M |
+| **All HOSE stocks** | Sortable / filterable table — ~400 rows, inline P/E and P/B data bars |
 
-Both dashboards are generated from the same payload (`docs/data_latest.json`):
-`index.html` is English, `index-vi.html` is Vietnamese (dark + light themes, English month
-names in charts).
+Both dashboards are generated from one template (`scripts/build_dashboard.py` →
+`get_dashboard_html()`): `index.html` is English, `index-vi.html` is Vietnamese. Every
+label — section titles, chart legends, axis titles, table headers, tooltips, empty states —
+comes from the `UI_STR` dictionary, and the build **fails** if any `__TOKEN__` is left
+unfilled, so a half-translated page cannot ship.
+
+### Chart interaction
+
+- **Shared crosshair tooltip** on every line chart (`mode: index`, `intersect: false`): one
+  vertical guideline, one box, the date on top and every visible series sorted by value at
+  2 decimals.
+- **Focus dimming**: hovering a legend entry or a selected-sector chip thickens that line and
+  dims the rest.
+- **Sector selection**: a searchable multi-select with removable chips replaces the wall of
+  pill buttons; *Select all*, *Deselect all* and *VN-Index only* stay as quick actions.
+- **Dual axes**: P/E (left) carries a gradient area fill, P/B (right) is drawn as a solid
+  line on the Market Valuation chart and dashed on the Index chart; each axis is tinted to
+  its metric and labelled (`left axis` / `right axis`).
+- **Sticky table**: the header row and the ticker column stay pinned while scrolling.
+- Times and dates on the page are shown in **Vietnam time** (`Asia/Ho_Chi_Minh`), with the
+  weekday spelled out in the page's language.
 
 ---
 
