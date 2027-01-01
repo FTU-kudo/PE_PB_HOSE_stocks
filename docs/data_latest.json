@@ -1,7 +1,7 @@
 {
   "market": {
     "date": "2026-12-31",
-    "update_time": "2027-01-01T00:11:55.552249+07:00",
+    "update_time": "2027-01-02T00:17:21.550804+07:00",
     "median_pe": 8.51,
     "median_pb": 0.77,
     "weighted_pe": 9.44,
@@ -231312,7 +231312,7 @@
       "sector": "Unknown",
       "industry": "Unknown",
       "group": "Unknown",
-      "shares": null
+      "shares": 15500000.0
     },
     {
       "ticker": "HEV",
